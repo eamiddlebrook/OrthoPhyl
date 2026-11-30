@@ -34,20 +34,26 @@ mv orthophyl_latest.sif OrthoPhyl.v3.3.sif
 
 ### Building the Container Yourself
 
-The recipe is `Singularity.OP.v3.3.recipe` at the repo root. It stages the CheckM2 DIAMOND reference database from a pre-downloaded host copy (to avoid a ~2.9 GB network fetch on every build) via a **required** build-arg:
+The recipe is `Singularity.OP.v3.3.recipe` at the repo root. It stages two large reference-data files from pre-downloaded host copies (to avoid network fetches on every build) via **required** build-args — CheckM2's DIAMOND database and CheckM1's reference-data tarball:
 
 ```bash
 apptainer build \
     --build-arg checkm2_db_path=/path/to/CheckM2_database/uniref100.KO.1.dmnd \
+    --build-arg checkm1_data_path=/path/to/checkm_data_2015_01_16.tar.gz \
     OrthoPhyl.v3.3.sif \
     Singularity.OP.v3.3.recipe
 ```
+
+`checkm1_data_path` must point at CheckM 1.4.0's own reference-data tarball
+(`checkm_data_2015_01_16.tar.gz`, from [Zenodo](https://zenodo.org/record/7401545));
+`checkm-genome`'s install-time hook validates and extracts it during the
+build.
 
 ### Container Structure
 
 The container includes:
 - **Base environment**: OrthoPhyl, OrthoFinder, IQ-TREE, MAFFT, trimAl, FastTree, HMMER, etc.
-- **gather_genomes environment**: CheckM2, bbmap, NCBI datasets CLI, entrez-direct (the CheckM2 DIAMOND database is baked in and `CHECKM2DB` is exported)
+- **gather_genomes environment**: both CheckM2 and CheckM 1.4.0 + gPlace, bbmap, NCBI datasets CLI, entrez-direct (both QC engines' reference data are baked in; `CHECKM2DB` is exported). Because `--qc-tool auto` (the wrapper's default) picks CheckM1 whenever a `checkm` binary is on `PATH`, **the container's default QC engine is CheckM1** — pass `--qc-tool checkm2` to get the old DIAMOND-based behavior instead.
 - **Additional tools**: ASTRAL, catfasta2phyml, Alignment Assessment
 - **OrthoPhyl code**: Cloned from GitHub at `/opt/gits/OrthoPhyl/`
 

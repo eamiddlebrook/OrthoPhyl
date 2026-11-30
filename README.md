@@ -200,21 +200,46 @@ export CHECKM2DB=/path/to/CheckM2_database/uniref100.KO.1.dmnd
 
 To also use `--qc-tool checkm1` (the wrapper's default QC engine — no DIAMOND
 step, so it avoids the OOM failure mode described in [Issue 3](#3-out-of-memory-during-genome-qc)
-below), add CheckM 1.4.0 + gPlace to the same env and point it at CheckM's
-reference data:
+below), add CheckM 1.4.0 + gPlace to the same env. `gtdb-gplace` is already a
+dependency of `checkm-genome>=1.4.0`, so it doesn't need to be listed
+separately; it does need Python 3.12+, which matters differently depending on
+whether you're upgrading an existing env or creating a fresh one:
 
 ```bash
-# mamba (not conda) is needed here for a clean dependency solve -- conda's
-# solver tries to downgrade an unrelated openjdk pin
-mamba install -n gather_genomes -c bioconda -c conda-forge \
-    "checkm-genome>=1.4.0" gtdb-gplace
+# Upgrading an EXISTING gather_genomes env: use classic `conda install`, not
+# `mamba install` -- mamba's (libmamba) solver segfaults here because it
+# can't cleanly reconcile checkm-genome 1.4.0's python>=3.12 requirement
+# against the env's existing, older python. conda's classic solver handles
+# it fine (just slower). Add the python bump explicitly so it's resolved
+# together with everything else, not left implicit:
+conda install -n gather_genomes -c bioconda -c conda-forge \
+    "checkm-genome=1.4.0" "python=3.12"
 
-# One-time: download CheckM's reference data (see https://github.com/Ecogenomics/CheckM/wiki)
-# and point CheckM at the extracted directory
-checkm data setRoot /path/to/checkm_data
+# Creating a FRESH gather_genomes env instead: mamba works fine here -- there's
+# no pre-existing python pin for the solver to fight with:
+mamba create -n gather_genomes -c bioconda -c conda-forge \
+    "checkm-genome=1.4.0" "python=3.12" bbmap entrez-direct ncbi-datasets-cli
+
+# Recommended either way: pin a current openjdk explicitly for security
+# patches, rather than relying on whatever transitive version satisfies
+# checkm-genome's Java dependency (can be an old patch release):
+mamba install -n gather_genomes -c conda-forge "openjdk=25"
 ```
 
-Inside the Apptainer/Singularity container, `gather_genomes` is already on `PATH` (currently CheckM2 only — see [readmes/README_APPTAINER.md](readmes/README_APPTAINER.md); `--qc-tool checkm1` is host/conda-env only for now).
+No manual reference-data step is needed: `checkm-genome`'s own post-link hook
+downloads its ~1.8 GB reference data tarball from Zenodo and runs `checkm data
+setRoot` automatically the first time it's installed into an env. To avoid
+that network fetch (e.g. on an air-gapped build host), pre-stage a local copy
+of `checkm_data_2015_01_16.tar.gz` and export `CHECKM_DATA_PATH=/path/to/that/tarball`
+before running `conda install`/`mamba create` — the post-link hook copies from
+there instead of fetching it.
+
+Inside the Apptainer/Singularity container, `gather_genomes` is already on `PATH`
+and includes both CheckM2 and CheckM1 — see [readmes/README_APPTAINER.md](readmes/README_APPTAINER.md).
+Because `--qc-tool auto` (the default) picks CheckM1 whenever a `checkm` binary
+is on `PATH`, this means **the container's default QC engine is CheckM1**, not
+CheckM2; pass `--qc-tool checkm2` explicitly if you want the old DIAMOND-based
+behavior instead.
 
 ### Basic Usage
 

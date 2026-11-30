@@ -19,6 +19,18 @@ AUTHOR earlm@lanl.gov
     #   runtime.
     {{ checkm2_db_path }} /opt/uniref100.KO.1.dmnd.staged
 
+    # CheckM1's reference data (~1.8 GB tarball, checkm_data_2015_01_16.tar.gz)
+    #   is staged the same way, for the same reason: checkm-genome's own
+    #   post-link.sh (run during the `micromamba create` below) downloads this
+    #   from Zenodo unless $CHECKM_DATA_PATH already points at a local copy of
+    #   the tarball -- so without staging it, every build would silently fetch
+    #   ~1.8 GB over the network. REQUIRED build-arg, no fallback:
+    #     singularity build --build-arg checkm1_data_path=/path/to/checkm_data_2015_01_16.tar.gz OrthoPhyl.sif Singularity.OP.v3.3.recipe
+    #   Unlike the CheckM2 DB above, this stays a flat tarball -- post-link.sh
+    #   wants $CHECKM_DATA_PATH pointing at the .tar.gz FILE itself (it does
+    #   the sha256 check and extraction, not us).
+    {{ checkm1_data_path }} /opt/checkm_data_2015_01_16.tar.gz.staged
+
 %post
     # save when the container was built
     NOW=`date`
@@ -45,14 +57,33 @@ AUTHOR earlm@lanl.gov
     #   Without this pin, micromamba resolves whatever the latest Python is at
     #   build time, silently breaking every `import ete3` in the pipeline.
     micromamba install --yes --name base --channel bioconda --channel conda-forge python=3.12 prodigal orthofinder=2.5.4 bbmap=39.01 fasttree hmmer mash prodigal ete3 raxml trimal r-essentials scipy iqtree pytest matplotlib
-    # CheckM2 (DIAMOND + ML) replaces legacy CheckM1: no pplacer/reference-tree,
-    #   so no python 3.10 / setuptools<82 pins are needed and there is no ~40 GB
-    #   RAM blow-up on placement. This env never imports ete3, so it does not
-    #   need (and must NOT have) the python=3.12 pin above -- checkm2's newest
-    #   build requires python>3.12, which is unsatisfiable with an exact ==3.12
-    #   pin ("checkm2 =* * does not exist" is libmamba's way of saying no
-    #   version of checkm2 satisfies both constraints at once).
-    micromamba create --yes -n gather_genomes -c bioconda -c conda-forge checkm2 bbmap entrez-direct ncbi-datasets-cli pytest
+    # gather_genomes carries BOTH QC engines: CheckM2 (DIAMOND + ML, no
+    #   pplacer/reference-tree, no ~40 GB RAM blow-up on placement) and
+    #   CheckM1 1.4.0 + gPlace (no DIAMOND step, avoids the OOM failure mode
+    #   documented under --qc-tool in CLAUDE.md). This env never imports ete3,
+    #   so the base env's python=3.12 pin above isn't inherited here -- but as
+    #   of checkm-genome 1.4.0 + current bioconda/conda-forge, checkm2 and
+    #   checkm-genome resolve together fine under an explicit python=3.12 pin
+    #   (verified against live channel data 2026-11-30), so it's pinned here
+    #   too for a reproducible build rather than left to float.
+    #   openjdk is pinned explicitly for security patching rather than left to
+    #   whatever transitive version checkm-genome happens to pull in.
+    #   $CHECKM_DATA_PATH points checkm-genome's post-link hook (which runs as
+    #   part of this `micromamba create`) at the tarball staged by %files
+    #   above, so it copies locally instead of fetching ~1.8 GB from Zenodo.
+    #   IMPORTANT: putting a `checkm` binary on PATH flips --qc-tool auto's
+    #   default inside this container from checkm2 to checkm1 (see CLAUDE.md's
+    #   "Genome QC engine" section) -- pass --qc-tool checkm2 explicitly to
+    #   keep the old DIAMOND-based behavior.
+    staged_checkm1_data=/opt/checkm_data_2015_01_16.tar.gz.staged
+    if [ ! -s "$staged_checkm1_data" ]; then
+        echo "FATAL: CheckM1 reference data not found at $staged_checkm1_data" >&2
+        echo "  -- the %files section's build-arg checkm1_data_path was likely not set. Build with:" >&2
+        echo "  singularity build --build-arg checkm1_data_path=/path/to/checkm_data_2015_01_16.tar.gz ..." >&2
+        exit 1
+    fi
+    CHECKM_DATA_PATH="$staged_checkm1_data" micromamba create --yes -n gather_genomes -c bioconda -c conda-forge checkm2 "checkm-genome=1.4.0" "python=3.12" "openjdk=25" bbmap entrez-direct ncbi-datasets-cli pytest
+    rm -f "$staged_checkm1_data"
     # Separate env for --annotator viral (VADR + VIGOR4 fallback). Kept apart
     #   from both base and gather_genomes on purpose: VADR pins its own
     #   infernal/hmmer/blast versions, different from base's -- installing it
