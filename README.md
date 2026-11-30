@@ -32,7 +32,7 @@ The **OrthoPhyl Pipeline Wrapper v2** (`orthophyl_pipeline_wrapper.py`) is an au
 ✅ **Intelligent Routing**: Automatically determines the best pipeline for each assembly  
 ✅ **Database Management**: Creates and versions hierarchical taxonomy databases  
 ✅ **Checkpoint/Resume**: Robust recovery from interruptions  
-✅ **Quality Control**: Integrated genome filtering with CheckM2 or bbmap  
+✅ **Quality Control**: Integrated genome filtering with CheckM1 (gPlace), CheckM2, or bbmap  
 ✅ **Batch Processing**: Handles multiple assemblies efficiently  
 ✅ **Flexible Configuration**: Supports various tree methods and data types  
 
@@ -93,7 +93,7 @@ INPUT: assemblies.tsv (assembly_path, taxonomy, [id])
   │       │   │    query; register the rest as built=false placeholders)
   │       │   └─ Graft subclade trees onto backbone → one merged megatree
   │       ├─ gather_filter_asms.sh --qc-only   (per subclade)
-  │       │   ├─ Run CheckM2/bbmap QC (subclade members + queries)
+  │       │   ├─ Run CheckM1/CheckM2/bbmap QC (subclade members + queries)
   │       │   └─ Filter by quality; abort if a required genome fails
   │       ├─ OrthoPhyl.sh
   │       │   ├─ Annotate genomes
@@ -171,6 +171,50 @@ mamba activate orthophyl
 ```
 
 A few external tools (ASTRAL, catfasta2phyml, Alignment_Assessment) are installed separately and pointed to via `control_file.paths` — see the [Manual Install section](README_OrthoPhyl_ReLeaf.md#ManualInstall) for those steps and troubleshooting (R, GNU parallel, `libnsl`, conda init).
+
+**Genome downloading/QC environment.** `--taxon`/`--input` runs that download genomes from NCBI, and any `--genome-dir` run that QCs them (the default, unless `--skip-qc` is given), shell out to `utils/gather_filter_asms.sh`, which needs a *separate* `gather_genomes` conda env — CheckM2's DIAMOND/lightgbm deps conflict with the main `orthophyl` env. Only skip this if you pass both `--skip-download` and `--skip-qc`.
+
+```bash
+conda create -n gather_genomes \
+    -c bioconda -c conda-forge \
+    checkm2 bbmap entrez-direct ncbi-datasets-cli
+
+# Download the CheckM2 DIAMOND reference database once (~2.9 GB)
+conda activate gather_genomes
+checkm2 database --download
+```
+
+`checkm2 database --download` records the DB path in a file inside the
+`gather_genomes` env itself, so a normal fresh install doesn't need anything
+further. Set the `CHECKM2DB` environment variable explicitly if you want to
+point at an *existing* downloaded copy instead of re-downloading — e.g.
+reusing one across environments/hosts, or (what OrthoPhyl's own Apptainer
+image does) staging a pre-downloaded `.dmnd` file at build time instead of
+downloading it fresh:
+
+```bash
+export CHECKM2DB=/path/to/CheckM2_database/uniref100.KO.1.dmnd
+```
+
+`CHECKM2DB`, if set, always takes priority over the recorded path.
+
+To also use `--qc-tool checkm1` (the wrapper's default QC engine — no DIAMOND
+step, so it avoids the OOM failure mode described in [Issue 3](#3-out-of-memory-during-genome-qc)
+below), add CheckM 1.4.0 + gPlace to the same env and point it at CheckM's
+reference data:
+
+```bash
+# mamba (not conda) is needed here for a clean dependency solve -- conda's
+# solver tries to downgrade an unrelated openjdk pin
+mamba install -n gather_genomes -c bioconda -c conda-forge \
+    "checkm-genome>=1.4.0" gtdb-gplace
+
+# One-time: download CheckM's reference data (see https://github.com/Ecogenomics/CheckM/wiki)
+# and point CheckM at the extracted directory
+checkm data setRoot /path/to/checkm_data
+```
+
+Inside the Apptainer/Singularity container, `gather_genomes` is already on `PATH` (currently CheckM2 only — see [readmes/README_APPTAINER.md](readmes/README_APPTAINER.md); `--qc-tool checkm1` is host/conda-env only for now).
 
 ### Basic Usage
 
@@ -331,8 +375,8 @@ Flags are grouped below by subject, matching `--help`'s layout.
 | Argument | Description | Default |
 |----------|-------------|---------|
 | `--threads` | Number of threads | 8 |
-| `--low-ram` | Reduced-memory CheckM2 mode (`--lowmem`) | False |
-| `--use-bbmap` | Use bbmap instead of CheckM2 for genome stats (faster, less RAM, no completeness/contamination filtering) | False |
+| `--low-ram` | Reduced-memory CheckM2 mode (`--lowmem`); no effect under `--qc-tool checkm1` | False |
+| `--use-bbmap` | Use bbmap instead of CheckM1/CheckM2 for genome stats (faster, less RAM, no completeness/contamination filtering) | False |
 | `--ani-shortlist` | OrthoFinder MASH-shortlist size (`-n`); forced so small databases still get HMMs built | 20 |
 
 ### Tree building
@@ -380,7 +424,9 @@ python orthophyl_pipeline_wrapper.py --taxon Methylorubrum \
 | `--orthophyl-runs` | TSV for initial database creation | None |
 | `--must-keep` | Accessions that must survive QC, or the run aborts with a per-metric report | None |
 | `--keep-failing-query` | Let a failing query genome through with a warning instead of aborting | False |
-| `--skip-qc` | Skip CheckM2 QC on `--genome-dir` genomes | False |
+| `--skip-qc` | Skip genome QC (CheckM1/CheckM2) on `--genome-dir` genomes | False |
+| `--qc-tool` | `checkm1` (no DIAMOND, slower, restores a real `duplication_ratio`), `checkm2` (DIAMOND-based, faster, hardcodes `duplication_ratio`=0.00), or `auto` (picks `checkm1` if a `checkm` binary is on PATH, else `checkm2`) | `auto` |
+| `--gplace-max-memory` | Soft RAM hint for `checkm1`'s gPlace step (e.g. `3G`) -- empirically not a hard cap (~2.9x overshoot observed); batching is what actually bounds memory. Rejected together with `--qc-tool checkm2` | auto-sized |
 
 ### Taxon mode (`--taxon`)
 
@@ -490,14 +536,29 @@ dig up the exact timestamped path. If no matching run is found, it logs a
 warning and starts a fresh run instead of resuming nothing. Pass
 `--output-dir` explicitly to pin down a specific run.
 
-### 3. Out of Memory During CheckM2
+### 3. Out of Memory During Genome QC
 
-**Problem**: CheckM2 fails with memory errors
+**Problem**: CheckM2 fails with memory errors. Its internal `diamond blastp`
+step has RSS that varies wildly block-to-block regardless of thread count,
+`--block-size`, or `--lowmem` -- it can OOM-kill even at a conservative
+thread count.
 
 **Solution**:
 ```bash
-# CheckM2 (DIAMOND + ML models, no reference tree/pplacer) already uses far less
-# RAM than legacy CheckM1. Use --low-ram to halve DIAMOND RAM, or --use-bbmap to skip.
+# Option A: switch to CheckM1 + gPlace -- no DIAMOND step. Auto-selected if a
+# 'checkm' binary is on PATH (--qc-tool auto, the default), or force it
+# explicitly. Slower (~46s/genome in testing) and restores a real
+# duplication_ratio metric that CheckM2 hardcoded to 0.00, so existing
+# --max-dup/--max-contam thresholds may newly flag genomes that used to pass.
+python orthophyl_pipeline_wrapper.py \
+    --qc-tool checkm1 \
+    --threads 16
+
+# --gplace-max-memory lowers CheckM1's soft RAM hint, but it is NOT an
+# enforced cap (~2.9x overshoot observed empirically). Memory is actually
+# bounded by batching, not this flag.
+
+# Option B: stay on CheckM2 but reduce its RAM use, or skip QC entirely
 python orthophyl_pipeline_wrapper.py \
     --low-ram --use-bbmap \
     --threads 16  # Reduce threads
@@ -554,6 +615,10 @@ ls databases/MyDatabase_db/orthophyl_run/OG_alignmentsToHMM/hmms_final/
 
 2. **Low-Memory Systems**:
    ```bash
+   # Switch genome QC off DIAMOND-based CheckM2 entirely (recommended first)
+   --qc-tool checkm1
+
+   # Or reduce CheckM2's own RAM use / skip QC stats
    --low-ram --use-bbmap
    ```
 

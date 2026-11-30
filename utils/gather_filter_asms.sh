@@ -98,8 +98,9 @@ use_bbmap=false
 qc_tool="auto"
 
 # Explicit override for the thread count passed to CheckM2's internal DIAMOND
-#   call, or to CheckM1's `checkm lineage_wf -t` (see calc_checkm_threads
-#   below). Empty means auto-size from RAM.
+#   call, or to CheckM1's `checkm lineage_wf -t` (see calc_checkm_threads /
+#   calc_checkm1_threads below). Empty means auto-size (CheckM2: from RAM;
+#   CheckM1: just the general pipeline thread count).
 checkm_threads_override=""
 
 # Explicit override for CheckM1's --gplace_max_memory (see
@@ -119,6 +120,12 @@ gplace_max_memory_override=""
 #   index) + ~1GB per thread, at 80% of available RAM to leave headroom for
 #   the rest of the pipeline and any other processes on the host. Never
 #   exceeds the general pipeline thread count.
+#
+#   CheckM2-only -- do NOT reuse for CheckM1 (see calc_checkm1_threads below).
+#   This formula is deliberately pessimistic about per-thread memory because
+#   DIAMOND's is; applying it to CheckM1 throttles it for no reason (e.g. it
+#   collapses to 1 thread on a host with <8GB MemAvailable, regardless of
+#   --threads) since CheckM1's marker-ID step doesn't share that profile.
 calc_checkm_threads () {
 	if [ -n "$checkm_threads_override" ]; then
 		echo "$checkm_threads_override"
@@ -138,6 +145,23 @@ calc_checkm_threads () {
 	[ "$auto_threads" -lt 1 ] && auto_threads=1
 	[ "$auto_threads" -gt "$threads" ] && auto_threads=$threads
 	echo "$auto_threads"
+}
+
+# Pick the thread count to pass to CheckM1's `checkm lineage_wf -t`.
+#   Unlike CheckM2/DIAMOND, CheckM1's marker-ID step (pyhmmer) is memory-flat
+#   regardless of thread count (~1.8GB RSS observed in prototype testing,
+#   independent of -t), and gPlace's memory is governed separately by
+#   --gplace_max_memory + get_stats_with_checkM1's batching -- so there is no
+#   DIAMOND-style memory-per-thread tradeoff to budget against here. Just use
+#   the general pipeline thread count (or the explicit override); CheckM1 is
+#   CPU-bound and slow (~46s/genome at 4 threads in testing), so throttling it
+#   below $threads only makes that worse for no memory benefit.
+calc_checkm1_threads () {
+	if [ -n "$checkm_threads_override" ]; then
+		echo "$checkm_threads_override"
+		return
+	fi
+	echo "$threads"
 }
 
 # Pick the --gplace_max_memory value for CheckM1's `checkm lineage_wf` call.
@@ -1004,7 +1028,7 @@ get_stats_with_checkM1 () {
 	checkM_type=$3
 	suffix=$4
 
-	checkm_threads=$(calc_checkm_threads)
+	checkm_threads=$(calc_checkm1_threads)
 	gplace_cap=$(calc_gplace_max_memory)
 	echo "  Using $checkm_threads thread(s), --gplace_max_memory $gplace_cap for CheckM1" \
 		"(pipeline threads: $threads)"
