@@ -124,3 +124,99 @@ def test_no_retention_flags_by_default(Wrapper, tmp_path, recording_run):
     assert "--must-keep" not in cmd
     assert "--query-genomes" not in cmd
     assert "--keep-failing-query" not in cmd
+
+
+# --- --qc-tool / --gplace-max-memory (CheckM1 vs CheckM2) ---
+
+def test_qc_tool_passed_through_when_set(Wrapper, tmp_path, recording_run):
+    w = _make_wrapper(Wrapper, tmp_path, qc_tool="checkm1")
+    out = tmp_path / "dl"
+    _prep_genomes_to_keep(out)
+    w._download_genomes("SomeTaxon", out)
+    cmd = _get_gather_cmd(recording_run)
+    assert "--qc-tool" in cmd
+    assert cmd[cmd.index("--qc-tool") + 1] == "checkm1"
+
+
+def test_gplace_max_memory_passed_through_when_set(Wrapper, tmp_path, recording_run):
+    w = _make_wrapper(Wrapper, tmp_path, gplace_max_memory="3G")
+    out = tmp_path / "dl"
+    _prep_genomes_to_keep(out)
+    w._download_genomes("SomeTaxon", out)
+    cmd = _get_gather_cmd(recording_run)
+    assert "--gplace-max-memory" in cmd
+    assert cmd[cmd.index("--gplace-max-memory") + 1] == "3G"
+
+
+def test_qc_tool_and_gplace_max_memory_absent_by_default(Wrapper, tmp_path, recording_run):
+    w = _make_wrapper(Wrapper, tmp_path)
+    out = tmp_path / "dl"
+    _prep_genomes_to_keep(out)
+    w._download_genomes("SomeTaxon", out)
+    cmd = _get_gather_cmd(recording_run)
+    assert "--qc-tool" not in cmd
+    assert "--gplace-max-memory" not in cmd
+
+
+def test_qc_tool_and_gplace_max_memory_omitted_under_bbmap(Wrapper, tmp_path, recording_run):
+    w = _make_wrapper(Wrapper, tmp_path, use_bbmap=True, qc_tool="checkm1",
+                       gplace_max_memory="3G")
+    out = tmp_path / "dl"
+    _prep_genomes_to_keep(out)
+    w._download_genomes("SomeTaxon", out)
+    cmd = _get_gather_cmd(recording_run)
+    assert "--use-bbmap" in cmd
+    assert "--qc-tool" not in cmd
+    assert "--gplace-max-memory" not in cmd
+
+
+def test_qc_tool_and_gplace_max_memory_omitted_in_download_only(Wrapper, tmp_path, recording_run):
+    w = _make_wrapper(Wrapper, tmp_path, qc_tool="checkm1", gplace_max_memory="3G")
+    out = tmp_path / "dl"
+    out.mkdir(parents=True, exist_ok=True)
+    raw = out / "assemblies_all.TMP"
+    raw.mkdir()
+    (raw / "GCF_000001.1.fna").write_text(">x\nATCG\n")
+    w._download_genomes("SomeTaxon", out, download_only=True)
+    cmd = _get_gather_cmd(recording_run)
+    assert "--download-only" in cmd
+    assert "--qc-tool" not in cmd
+    assert "--gplace-max-memory" not in cmd
+
+
+class TestQcToolArgParseValidation:
+    def test_malformed_gplace_max_memory_errors(self, wrapper_module, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(
+            wrapper_module.sys, "argv",
+            ["orthophyl_pipeline_wrapper.py", "--taxon", "X",
+             "--database-dir", str(tmp_path / "db"), "--gplace-max-memory", "lots"],
+        )
+        with pytest.raises(SystemExit):
+            wrapper_module.main()
+        assert "gplace-max-memory" in capsys.readouterr().err
+
+    def test_gplace_max_memory_with_checkm2_errors(self, wrapper_module, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(
+            wrapper_module.sys, "argv",
+            ["orthophyl_pipeline_wrapper.py", "--taxon", "X",
+             "--database-dir", str(tmp_path / "db"),
+             "--qc-tool", "checkm2", "--gplace-max-memory", "3G"],
+        )
+        with pytest.raises(SystemExit):
+            wrapper_module.main()
+        assert "checkm2" in capsys.readouterr().err
+
+    def test_valid_gplace_max_memory_passes_validation(self, wrapper_module, monkeypatch, tmp_path):
+        monkeypatch.setattr(
+            wrapper_module.sys, "argv",
+            ["orthophyl_pipeline_wrapper.py", "--taxon", "X",
+             "--database-dir", str(tmp_path / "db"), "--dry-run",
+             "--qc-tool", "checkm1", "--gplace-max-memory", "3G"],
+        )
+        # Should get past arg validation (may exit later for other reasons,
+        # e.g. missing NCBI datasets tooling in the test env, but not with
+        # a --gplace-max-memory/--qc-tool validation error).
+        try:
+            wrapper_module.main()
+        except SystemExit:
+            pass

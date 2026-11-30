@@ -137,13 +137,33 @@ ls -R databases/{database}_db/current/orthophyl_run/
 
 #### 6. "CheckM2 failed" or "Out of memory"
 
-**Cause**: CheckM2 (`checkm2 predict`) uses DIAMOND + pretrained ML models, so it
-needs far less RAM than the legacy CheckM1 (which ran pplacer against a large
-reference tree). Memory pressure is usually driven by DIAMOND on large batches.
+**Cause**: CheckM2's internal `diamond blastp` step has RSS that varies wildly
+block-to-block regardless of thread count, `--block-size`, or `--lowmem` — on a
+15GB host it OOM-killed even at the auto-sized thread count. `--qc-tool checkm1`
+(see below) sidesteps DIAMOND entirely and is the better fix if the binary is
+available; `--low-ram`/`--use-bbmap` are the CheckM2-only mitigations.
 
 **Solutions**:
 ```bash
-# Option A: Use low RAM mode (passes CheckM2 --lowmem, halving DIAMOND RAM)
+# Option A: Switch to CheckM1 + gPlace (no DIAMOND; auto-selected if a
+# 'checkm' binary is on PATH, but can be forced explicitly). Slower
+# (~46s/genome in testing) and restores a real duplication_ratio metric
+# that CheckM2 hardcoded to 0.00, so existing --max-dup/--max-contam
+# thresholds may newly flag genomes that used to pass -- see CLAUDE.md's
+# "Genome QC engine" note.
+python orthophyl_pipeline_wrapper.py \
+    --input assemblies.tsv \
+    --database-dir databases/ \
+    --output-dir results/ \
+    --gather-script utils/gather_filter_asms.sh \
+    --qc-tool checkm1
+
+# --gplace-max-memory (CheckM1's soft RAM hint) can be lowered too, but it is
+# NOT an enforced cap -- empirically ~2.9x overshoot observed. Memory is
+# actually bounded by batching (CHECKM1_BATCH_SIZE env var), not this flag.
+
+# Option B: Use low RAM mode (passes CheckM2 --lowmem, halving DIAMOND RAM --
+# CheckM2 only, no effect under --qc-tool checkm1)
 python orthophyl_pipeline_wrapper.py \
     --input assemblies.tsv \
     --database-dir databases/ \
@@ -151,7 +171,7 @@ python orthophyl_pipeline_wrapper.py \
     --gather-script utils/gather_filter_asms.sh \
     --low-ram
 
-# Option B: Skip CheckM2 entirely (fastest, lowest RAM, less stringent)
+# Option C: Skip CheckM entirely (fastest, lowest RAM, less stringent)
 python orthophyl_pipeline_wrapper.py \
     --input assemblies.tsv \
     --database-dir databases/ \
@@ -159,7 +179,7 @@ python orthophyl_pipeline_wrapper.py \
     --gather-script utils/gather_filter_asms.sh \
     --use-bbmap
 
-# Option C: Pre-filter genomes manually and use --skip-download
+# Option D: Pre-filter genomes manually and use --skip-download
 ```
 
 ---

@@ -119,6 +119,8 @@ class PipelineWrapper:
         low_ram: bool = False,
         use_bbmap: bool = False,
         checkm_threads: Optional[int] = None,
+        qc_tool: Optional[str] = None,
+        gplace_max_memory: Optional[str] = None,
         must_keep: Optional[str] = None,
         keep_failing_query: bool = False,
         ani_shortlist: int = 20,
@@ -234,6 +236,14 @@ class PipelineWrapper:
         self.low_ram = low_ram
         self.use_bbmap = use_bbmap
         self.checkm_threads = checkm_threads
+        # qc_tool : None lets gather_filter_asms.sh auto-pick (CheckM1 if
+        #   'checkm' is on PATH, else CheckM2 -- keeps a CheckM2-only
+        #   container working unchanged). gplace_max_memory is CheckM1-only
+        #   (--gplace_max_memory is a soft hint, not an enforced cap -- see
+        #   calc_gplace_max_memory in gather_filter_asms.sh); ignored under
+        #   CheckM2.
+        self.qc_tool = qc_tool
+        self.gplace_max_memory = gplace_max_memory
         # Genome-retention controls, passed through to gather_filter_asms.sh.
         #   must_keep : comma-sep accession list OR path to a file (one per line);
         #               these must survive QC or the download aborts.
@@ -700,7 +710,9 @@ class PipelineWrapper:
                 logger.info(f"  Skip download: {self.skip_download}")
                 logger.info(f"  Low RAM mode: {self.low_ram}")
                 logger.info(f"  Use bbmap stats: {self.use_bbmap}")
-                logger.info(f"  CheckM2 threads override: {self.checkm_threads or 'auto'}")
+                logger.info(f"  QC tool: {self.qc_tool or 'auto'}")
+                logger.info(f"  CheckM threads override: {self.checkm_threads or 'auto'}")
+                logger.info(f"  CheckM1 --gplace_max_memory override: {self.gplace_max_memory or 'auto'}")
             
             # Phase 1: Initialization
             self._phase_initialization()
@@ -2445,18 +2457,29 @@ class PipelineWrapper:
                 cmd.append('--use-bbmap')
                 logger.info(f"  Using bbmap statswrapper instead of CheckM2")
             else:
+                if self.qc_tool:
+                    cmd.extend(['--qc-tool', self.qc_tool])
+                    logger.info(f"  QC tool: {self.qc_tool} (override)")
                 if self.low_ram:
                     cmd.append('--lowmem')
-                    logger.info(f"  Using CheckM2 --lowmem option (low RAM mode)")
+                    logger.info(f"  Using CheckM2 --lowmem option (low RAM mode, "
+                                f"no effect under --qc-tool checkm1)")
                 # CheckM2's internal DIAMOND call needs its own thread budget --
                 #   DIAMOND's memory scales heavily with thread count, separately
                 #   from --lowmem's block-size reduction, so the general pipeline
                 #   --threads value (tuned for Prodigal/OrthoFinder/etc.) can
                 #   overcommit RAM here even with --lowmem on. Default: let
-                #   gather_filter_asms.sh auto-size it from available RAM.
+                #   gather_filter_asms.sh auto-size it from available RAM. CheckM1
+                #   reuses the same override for its own -t.
                 if self.checkm_threads:
                     cmd.extend(['--checkm-threads', str(self.checkm_threads)])
-                    logger.info(f"  CheckM2/DIAMOND threads: {self.checkm_threads} (override)")
+                    logger.info(f"  CheckM threads: {self.checkm_threads} (override)")
+                # CheckM1-only: --gplace_max_memory is a soft hint, not an
+                #   enforced cap (empirically ~2-3x overshoot) -- default lets
+                #   gather_filter_asms.sh auto-size it from available RAM.
+                if self.gplace_max_memory:
+                    cmd.extend(['--gplace-max-memory', self.gplace_max_memory])
+                    logger.info(f"  CheckM1 --gplace_max_memory: {self.gplace_max_memory} (override)")
 
             # Genome-retention controls. Pass the raw --must-keep value straight
             #   through -- the gather script resolves list-vs-file itself.
@@ -2524,17 +2547,18 @@ class PipelineWrapper:
 
         # QC ran (full or qc_only): validate the stats table and genomes_to_keep/.
         # Defense-in-depth: verify the QC stats table was actually populated.
-        # If CheckM2 crashes (e.g. OOM), gather_filter_asms.sh can leave
-        # assemblies_all.stats.txt as a header-only file, which causes the stats
-        # filter to match nothing and pass EVERY raw assembly through unfiltered.
-        # The bash script now aborts in that case, but we double-check here so a
-        # regression can never silently feed unfiltered genomes into OrthoPhyl.
+        # If CheckM crashes (e.g. OOM, either engine), gather_filter_asms.sh can
+        # leave assemblies_all.stats.txt as a header-only file, which causes the
+        # stats filter to match nothing and pass EVERY raw assembly through
+        # unfiltered. The bash script now aborts in that case, but we
+        # double-check here so a regression can never silently feed unfiltered
+        # genomes into OrthoPhyl.
         if not self.use_bbmap:
             stats_file = output_dir / "assemblies_all.stats.txt"
             if not stats_file.exists():
                 raise RuntimeError(
                     f"QC stats file not found after download: {stats_file}\n"
-                    f"CheckM2 may have failed (possibly out of memory).\n"
+                    f"CheckM may have failed (possibly out of memory).\n"
                     f"Check log: {log_file}"
                 )
             with open(stats_file) as sf:
@@ -2542,11 +2566,12 @@ class PipelineWrapper:
             if n_stats_rows <= 0:
                 raise RuntimeError(
                     f"QC stats file contains no per-assembly rows: {stats_file}\n"
-                    f"This usually means CheckM2 crashed (e.g. out of memory) and no\n"
+                    f"This usually means CheckM crashed (e.g. out of memory) and no\n"
                     f"quality filtering was applied. Refusing to proceed with unfiltered\n"
                     f"assemblies.\n"
-                    f"Fix: re-run with --low-ram (CheckM2 --lowmem) or --use-bbmap,\n"
-                    f"or allocate more memory.\n"
+                    f"Fix: re-run with --low-ram (CheckM2 --lowmem), a lower\n"
+                    f"--gplace-max-memory (CheckM1), --qc-tool to switch engines, or\n"
+                    f"--use-bbmap, or allocate more memory.\n"
                     f"Check log: {log_file}"
                 )
 
@@ -4629,20 +4654,42 @@ Examples:
     performance_group.add_argument(
         '--low-ram',
         action='store_true',
-        help='Use reduced memory mode for CheckM2 (passes --lowmem to gather_filter_asms.sh)'
+        help='Use reduced memory mode for CheckM2 (passes --lowmem to gather_filter_asms.sh; '
+             'no effect under --qc-tool checkm1, use --gplace-max-memory instead)'
     )
     performance_group.add_argument(
         '--checkm-threads',
         type=int,
         default=None,
-        help="Threads for CheckM2's internal DIAMOND call (overrides auto-sizing "
-             "from available RAM; independent of --threads, since DIAMOND's memory "
-             "scales heavily with thread count separately from --low-ram)"
+        help="Threads for CheckM's internal search -- CheckM2's DIAMOND call or CheckM1's "
+             "marker-ID (overrides auto-sizing from available RAM; independent of --threads, "
+             "since DIAMOND's memory scales heavily with thread count separately from --low-ram)"
     )
     performance_group.add_argument(
         '--use-bbmap',
         action='store_true',
-        help='Use bbmap statswrapper instead of CheckM2 for genome statistics (faster, less RAM, but no completeness/contamination filtering)'
+        help='Use bbmap statswrapper instead of CheckM for genome statistics (faster, less RAM, but no completeness/contamination filtering)'
+    )
+    performance_group.add_argument(
+        '--qc-tool',
+        choices=['checkm1', 'checkm2'],
+        default=None,
+        help="Genome QC engine (passed to gather_filter_asms.sh's --qc-tool). Default: let "
+             "gather_filter_asms.sh auto-pick (CheckM1+gPlace if 'checkm' is on PATH, else "
+             "CheckM2) so a CheckM2-only container keeps working unchanged. CheckM1 avoids "
+             "DIAMOND's unbounded per-block memory spikes but is slower and restores a real "
+             "duplication_ratio metric that CheckM2 could not compute (CheckM2 always wrote "
+             "a 0.00 placeholder) -- existing --max-dup/--max-contam-style thresholds can now "
+             "flag genomes CheckM2 never would."
+    )
+    performance_group.add_argument(
+        '--gplace-max-memory',
+        type=str,
+        default=None,
+        help="CheckM1-only: value for checkm lineage_wf's --gplace_max_memory (e.g. '3G'). "
+             "This is a SOFT hint, not an enforced cap -- empirically ~2-3x overshoot observed "
+             "(a 3G cap peaked at 8.68GB on a 15GB-RAM host). Default: let "
+             "gather_filter_asms.sh auto-size it from available RAM. Ignored under CheckM2."
     )
     performance_group.add_argument(
         '--ani-shortlist',
@@ -5024,6 +5071,13 @@ Examples:
         args.geo = True
 
     # Validate argument combinations (mutually_exclusive_group handles --input vs --taxon vs --genome-dir)
+    if args.gplace_max_memory and not re.match(r'^\d+(\.\d+)?[MG]$', args.gplace_max_memory):
+        parser.error("--gplace-max-memory must look like '3G' or '512M' "
+                      "(checkm lineage_wf's --gplace_max_memory format).")
+    if args.gplace_max_memory and args.qc_tool == 'checkm2':
+        parser.error("--gplace-max-memory has no effect under --qc-tool checkm2 "
+                      "(it configures CheckM1's gPlace step). Drop --qc-tool "
+                      "checkm2, or drop --gplace-max-memory.")
     if args.update_existing and not args.taxon:
         parser.error("--update-existing requires --taxon mode.")
     if args.genome_dir and not args.clade_name:
@@ -5077,6 +5131,8 @@ Examples:
         low_ram=args.low_ram,
         use_bbmap=args.use_bbmap,
         checkm_threads=args.checkm_threads,
+        qc_tool=args.qc_tool,
+        gplace_max_memory=args.gplace_max_memory,
         must_keep=args.must_keep,
         keep_failing_query=args.keep_failing_query,
         ani_shortlist=args.ani_shortlist,

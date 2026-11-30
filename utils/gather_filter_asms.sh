@@ -18,6 +18,12 @@ conda create -n gather_genomes \
 checkm2 bbmap entrez-direct ncbi-datasets-cli
 then download the CheckM2 DIAMOND database once with:
 checkm2 database --download
+
+For CheckM1 (gPlace-based, --qc-tool checkm1) add checkm-genome>=1.4.0 and
+gtdb-gplace to the same env (mamba, not conda, is needed for a clean solve --
+conda's solver wants to downgrade an unrelated openjdk pin), then point it at
+reference data once with:
+checkm data setRoot /path/to/checkm_data
 "
 	conda activate gather_genomes || exit
 fi
@@ -78,9 +84,28 @@ export taxon_safe="${taxon// /_}"
 lowmem_flag=""
 use_bbmap=false
 
+# Which completeness/contamination engine to use. "auto" (the default) picks
+#   CheckM1 1.4.0+gPlace (checkm lineage_wf) if a `checkm` binary is on PATH,
+#   else falls back to CheckM2 -- this keeps a container built with CheckM2
+#   only (no recipe change yet for CheckM1) working unchanged. CheckM1 removed
+#   DIAMOND's unbounded per-block memory spikes entirely (see
+#   calc_gplace_max_memory below) at the cost of being much slower and of
+#   restoring a real duplication_ratio metric that CheckM2 could not compute
+#   (CheckM2 always wrote a 0.00 placeholder) -- existing MAX_dup/MAX_contam
+#   thresholds now actually bind under CheckM1, which can flag genomes CheckM2
+#   never would. An explicit --qc-tool value whose binary is missing is a
+#   hard error rather than a silent fallback.
+qc_tool="auto"
+
 # Explicit override for the thread count passed to CheckM2's internal DIAMOND
-#   call (see calc_checkm_threads below). Empty means auto-size from RAM.
+#   call, or to CheckM1's `checkm lineage_wf -t` (see calc_checkm_threads
+#   below). Empty means auto-size from RAM.
 checkm_threads_override=""
+
+# Explicit override for CheckM1's --gplace_max_memory (see
+#   calc_gplace_max_memory below). Empty means auto-size from RAM. Ignored
+#   under CheckM2.
+gplace_max_memory_override=""
 
 # Pick the thread count to pass to CheckM2's internal DIAMOND call.
 #   DIAMOND's memory scales heavily with thread count, separately from
@@ -113,6 +138,36 @@ calc_checkm_threads () {
 	[ "$auto_threads" -lt 1 ] && auto_threads=1
 	[ "$auto_threads" -gt "$threads" ] && auto_threads=$threads
 	echo "$auto_threads"
+}
+
+# Pick the --gplace_max_memory value for CheckM1's `checkm lineage_wf` call.
+#   Empirically (prototype test, 250 genomes / 4 threads, 15GB-RAM host),
+#   --gplace_max_memory is a SOFT hint, not an enforced cap: a 6G cap peaked
+#   at 12.5GB (OOM-killed by an external watchdog) and a 3G cap peaked at
+#   8.68GB (survived) -- roughly a 2.9x overshoot in both trials. There is no
+#   way to bound gPlace's actual peak directly, so this picks a cap well
+#   below available RAM (dividing by that same ~3x overshoot factor) and
+#   relies on get_stats_with_checkM1's batching (below) to additionally bound
+#   how much input gPlace ever sees in one call -- the 3G/250-genome
+#   combination is the only one actually verified.
+calc_gplace_max_memory () {
+	if [ -n "$gplace_max_memory_override" ]; then
+		echo "$gplace_max_memory_override"
+		return
+	fi
+	local mem_avail_kb
+	mem_avail_kb=$(awk '/MemAvailable:/{print $2}' /proc/meminfo 2>/dev/null)
+	if [ -z "$mem_avail_kb" ]; then
+		# /proc/meminfo unavailable -- fall back to the value verified empirically
+		#   on the 15GB test host rather than guessing higher.
+		echo "3G"
+		return
+	fi
+	local mem_avail_gb=$(( mem_avail_kb / 1024 / 1024 ))
+	local budget_gb=$(( mem_avail_gb * 80 / 100 ))
+	local cap_gb=$(( budget_gb / 3 ))
+	[ "$cap_gb" -lt 1 ] && cap_gb=1
+	echo "${cap_gb}G"
 }
 
 # Genome-retention controls (see stage_query_genomes / enforce_must_keep below).
@@ -150,9 +205,11 @@ ror_lookup=false
 prev_flag=""
 for arg in "$@"; do
     case "$prev_flag" in
-        --query-genomes)   query_genomes_arg="$arg";      prev_flag=""; continue ;;
-        --must-keep)       must_keep_arg="$arg";          prev_flag=""; continue ;;
-        --checkm-threads)  checkm_threads_override="$arg"; prev_flag=""; continue ;;
+        --query-genomes)        query_genomes_arg="$arg";          prev_flag=""; continue ;;
+        --must-keep)            must_keep_arg="$arg";              prev_flag=""; continue ;;
+        --checkm-threads)       checkm_threads_override="$arg";    prev_flag=""; continue ;;
+        --qc-tool)               qc_tool="$arg";                    prev_flag=""; continue ;;
+        --gplace-max-memory)    gplace_max_memory_override="$arg"; prev_flag=""; continue ;;
     esac
     case "$arg" in
         --lowmem|--reduced_tree)
@@ -174,20 +231,57 @@ for arg in "$@"; do
             ror_lookup=true
             echo "ROR lookup enabled: geo-provenance annotation will look up" \
                 "submitter org coordinates via the ROR API" ;;
-        --query-genomes=*)   query_genomes_arg="${arg#*=}" ;;
-        --must-keep=*)       must_keep_arg="${arg#*=}" ;;
-        --checkm-threads=*)  checkm_threads_override="${arg#*=}" ;;
-        --query-genomes|--must-keep|--checkm-threads) prev_flag="$arg" ;;
+        --query-genomes=*)      query_genomes_arg="${arg#*=}" ;;
+        --must-keep=*)          must_keep_arg="${arg#*=}" ;;
+        --checkm-threads=*)     checkm_threads_override="${arg#*=}" ;;
+        --qc-tool=*)            qc_tool="${arg#*=}" ;;
+        --gplace-max-memory=*)  gplace_max_memory_override="${arg#*=}" ;;
+        --query-genomes|--must-keep|--checkm-threads|--qc-tool|--gplace-max-memory) prev_flag="$arg" ;;
     esac
 done
 
 if [ -n "$checkm_threads_override" ]; then
-    echo "CheckM2 thread override: using $checkm_threads_override thread(s) for CheckM2/DIAMOND"
+    echo "CheckM thread override: using $checkm_threads_override thread(s) for CheckM's internal search (CheckM2 DIAMOND or CheckM1 marker-ID)"
 fi
 
 if [ "$download_only" = true ] && [ "$qc_only" = true ]; then
     echo "ERROR: --download-only and --qc-only are mutually exclusive" >&2
     exit 1
+fi
+
+# Resolve --qc-tool now (not lazily inside get_stats_with_checkM/1) so a bad
+#   explicit value fails fast rather than after the (slow) download phase.
+case "$qc_tool" in
+    auto)
+        if command -v checkm >/dev/null 2>&1; then
+            qc_tool="checkm1"
+            echo "QC tool: auto-selected CheckM1 (gPlace) -- 'checkm' found on PATH"
+        else
+            qc_tool="checkm2"
+            echo "QC tool: auto-selected CheckM2 -- no 'checkm' (CheckM1) binary on PATH"
+        fi
+        ;;
+    checkm1)
+        command -v checkm >/dev/null 2>&1 || {
+            echo "ERROR: --qc-tool checkm1 requested but 'checkm' is not on PATH." >&2
+            echo "       Install checkm-genome>=1.4.0 + gtdb-gplace in this env, or" >&2
+            echo "       drop --qc-tool to auto-select, or pass --qc-tool checkm2." >&2
+            exit 1
+        }
+        echo "QC tool: CheckM1 (gPlace), explicitly requested" ;;
+    checkm2)
+        command -v checkm2 >/dev/null 2>&1 || {
+            echo "ERROR: --qc-tool checkm2 requested but 'checkm2' is not on PATH." >&2
+            exit 1
+        }
+        echo "QC tool: CheckM2, explicitly requested" ;;
+    *)
+        echo "ERROR: unknown --qc-tool '$qc_tool' (expected: auto, checkm1, checkm2)" >&2
+        exit 1 ;;
+esac
+if [[ -n "$lowmem_flag" && "$qc_tool" == "checkm1" ]]; then
+    echo "NOTE: --lowmem/--reduced_tree has no effect under --qc-tool checkm1" \
+        "(CheckM2-only flag); use --gplace-max-memory instead."
 fi
 
 # Resolve the genome-retention inputs while still in the caller's CWD (the paths
@@ -341,6 +435,8 @@ main () {
 	# Choose stats method based on flag
 	if [ "$use_bbmap" = true ]; then
 		get_asm_stats "$wd"/assemblies_all.TMP/
+	elif [ "$qc_tool" = "checkm1" ]; then
+		get_stats_with_checkM1 "$wd"/assemblies_all.TMP/ $wd/checkM_out genome fna
 	else
 		get_stats_with_checkM "$wd"/assemblies_all.TMP/ $wd/checkM_out genome fna
 	fi
@@ -884,6 +980,165 @@ get_stats_with_checkM () {
 	then
 		echo "ERROR: CheckM2 stats row count ($n_stats) does not match the number of" >&2
 		echo "       input assemblies ($n_input). CheckM2 likely crashed on some genomes." >&2
+		echo "       Aborting so partially-filtered assemblies are NOT passed to OrthoPhyl." >&2
+		exit 1
+	fi
+}
+
+get_stats_with_checkM1 () {
+	echo "############################################################"
+        echo "###### Run CheckM1 (gPlace) to get completeness,     ######"
+        echo "####### contamination and general assembly metrics  #######"
+        echo "############################################################"
+	# CheckM1 1.4.0 + gPlace (replaces the old pplacer placement step) removes
+	#   DIAMOND's unbounded per-block memory spikes entirely, but its own
+	#   --gplace_max_memory is only a soft hint (see calc_gplace_max_memory
+	#   above) -- so, like the pre-CheckM2 script, still batch the input to
+	#   bound how many genomes any single `checkm lineage_wf` call ever has to
+	#   place at once. 250 is the only batch size actually verified (prototype
+	#   test: 250 genomes / 4 threads / 3G cap -> 8.68GB peak, survived).
+	#   Overridable via $CHECKM1_BATCH_SIZE for testing smaller batches.
+	local checkm1_batch_size=${CHECKM1_BATCH_SIZE:-250}
+	checkM_input=$1
+	checkM_dir=$2
+	checkM_type=$3
+	suffix=$4
+
+	checkm_threads=$(calc_checkm_threads)
+	gplace_cap=$(calc_gplace_max_memory)
+	echo "  Using $checkm_threads thread(s), --gplace_max_memory $gplace_cap for CheckM1" \
+		"(pipeline threads: $threads)"
+
+	# CheckM1 takes a folder + extension; -g selects already-called-genes
+	#   (protein) input. The gather scripts only ever pass "genome", but keep
+	#   the branch for parity with get_stats_with_checkM.
+	if [[ $checkM_type == "protien" ]]
+	then
+		checkM_args="-t $checkm_threads -g -x $suffix --tmpdir $TMPDIR --gplace_max_memory $gplace_cap"
+	elif [[ $checkM_type == "genome" ]]
+	then
+		checkM_args="-t $checkm_threads -x $suffix --tmpdir $TMPDIR --gplace_max_memory $gplace_cap"
+	else
+		echo "Unknown checkM input type" && exit
+	fi
+
+	mkdir "$checkM_dir"
+	cd "$checkM_dir" || exit
+
+	# Split assemblies into $checkm1_batch_size-genome subsets via symlinks,
+	#   mirroring the pre-CheckM2 script's manual batching (same reasoning,
+	#   different knob: that script bounded pplacer's RAM this way, this one
+	#   bounds gPlace's).
+	J=0
+	K=0
+	for I in $(ls "$checkM_input"/*."$suffix")
+	do
+		if [ $((J % checkm1_batch_size)) -eq 0 ]
+		then
+			K=$((K+1))
+			mkdir "$checkM_dir"/batch_${K}
+			cd "$checkM_dir"/batch_${K} || exit
+		fi
+		ln -s "$I" ./
+		J=$((J+1))
+	done
+	cd "$checkM_dir" || exit
+
+	# checkm lineage_wf refuses to write into an existing output dir, unlike
+	#   CheckM2's --force, so each batch_N_out is created fresh by the call
+	#   itself -- do not mkdir it ahead of time.
+	J=1
+	while [ $J -le $K ]
+	do
+		batch_in="$checkM_dir"/batch_${J}
+		batch_out="$checkM_dir"/batch_${J}_out
+		echo "  Running CheckM1 batch $J of $K with args: ${checkM_args}"
+		checkm lineage_wf ${checkM_args} "$batch_in" "$batch_out"
+		checkm_rc=$?
+		# CheckM1/gPlace can still be OOM-killed (SIGKILL -> exit 137) or fail
+		# silently. If we do not abort here, aggregation below produces a
+		# header-only/partial stats file and unfiltered assemblies get passed
+		# downstream. Fail loudly instead.
+		if [ $checkm_rc -ne 0 ]
+		then
+			echo "ERROR: CheckM1 batch $J of $K exited with code $checkm_rc." >&2
+			echo "       If this is an out-of-memory kill, re-run with a lower" >&2
+			echo "       --gplace-max-memory, a lower CHECKM1_BATCH_SIZE, fewer" >&2
+			echo "       --checkm-threads, --qc-tool checkm2, or --use-bbmap." >&2
+			echo "       If instead gPlace itself refused to start (\"--max_memory ..." >&2
+			echo "       is too small\"), the auto-sized cap was too low for this" >&2
+			echo "       host/batch -- re-run with a HIGHER --gplace-max-memory" >&2
+			echo "       (gPlace's own estimate is in the error above) or a lower" >&2
+			echo "       CHECKM1_BATCH_SIZE so fewer genomes are gPlaced at once." >&2
+			echo "       Aborting so unfiltered assemblies are NOT passed to OrthoPhyl." >&2
+			exit 1
+		fi
+		batch_report="${batch_out}/quality_report.tsv"
+		if [ ! -s "$batch_report" ]
+		then
+			echo "ERROR: CheckM1 batch $J of $K produced no report output:" >&2
+			echo "       missing or empty $batch_report" >&2
+			echo "       CheckM1 likely crashed (possibly OOM). Aborting so unfiltered" >&2
+			echo "       assemblies are NOT passed to OrthoPhyl." >&2
+			exit 1
+		fi
+		J=$((J+1))
+	done
+
+	# Aggregate CheckM1 output into the legacy 18-column stats layout that
+	#   filter_asm_by_stats consumes (it reads: acc[1], dup[11], completeness[12],
+	#   contamination[13], GC[14], Genome-size[16], scaff_N50[18]). Unlike
+	#   CheckM2, CheckM1's quality_report.tsv has real marker-copy-number
+	#   columns ("0".."5+"), so duplication_ratio is computed, not a
+	#   placeholder -- same formula the pre-CheckM2 script used against
+	#   bin_stats_ext.tsv: (5+copy*5 + 4copy*4 + 3copy*3 + 2copy*2) / markers.
+	#   Columns are matched by HEADER NAME, not position -- CheckM 1.4.0
+	#   changed bin_stats_ext.tsv to a gzipped per-line Python-dict-literal
+	#   format, so quality_report.tsv (stable, documented) is the only safe
+	#   source; this also matches the convention get_stats_with_checkM already
+	#   uses for CheckM2.
+	echo "acc lineage #markerGenes #genomes_based_on missing 1copy 2copy 3copy 4copy 5+copy duplication_ratio completeness contamination GC GC_std Genome-size #scaffs scaff_N50" \
+		> $wd/assemblies_all.stats.txt
+	awk -F'\t' '
+		NR==1 {
+			for (i=1; i<=NF; i++) col[$i]=i
+			next
+		}
+		FNR==1 { next }
+		{
+			name=$(col["Bin Id"])
+			lineage=$(col["Marker lineage"]); gsub(/ /,"_",lineage)
+			markers=$(col["# markers"]); genomes_based_on=$(col["# genomes"])
+			missing=$(col["0"]); one=$(col["1"]); two=$(col["2"])
+			three=$(col["3"]); four=$(col["4"]); five=$(col["5+"])
+			comp=$(col["Completeness"]); cont=$(col["Contamination"])
+			gc=$(col["GC"]); gc_std=$(col["GC std (scaffolds > 1kbp)"])
+			size=$(col["Genome size (bp)"]); nscaf=$(col["# scaffolds"])
+			n50=$(col["N50 (contigs)"])
+			dup = (markers > 0) ? (five*5+four*4+three*3+two*2)/markers : "NA"
+			# acc lineage mark genomes missing 1c 2c 3c 4c 5c dup comp contam GC GCstd size scaffs N50
+			print name,lineage,markers,genomes_based_on,missing,one,two,three,four,five,dup,comp,cont,gc,gc_std,size,nscaf,n50
+		}
+	' "$checkM_dir"/batch_*_out/quality_report.tsv \
+		>> $wd/assemblies_all.stats.txt
+
+	# Sanity check: every input assembly must have a stats row. A mismatch means
+	# CheckM1 silently dropped genomes (partial crash) -- abort rather than let the
+	# stats filter under-report and pass unfiltered assemblies downstream.
+	n_input=$(ls $checkM_input/*.$suffix 2>/dev/null | wc -l)
+	n_stats=$(tail -n +2 $wd/assemblies_all.stats.txt | wc -l)
+	echo "  CheckM1 stats: $n_stats rows for $n_input input assemblies"
+	if [ "$n_stats" -eq 0 ]
+	then
+		echo "ERROR: CheckM1 produced no per-assembly stats ($wd/assemblies_all.stats.txt" >&2
+		echo "       contains only a header). Aborting so unfiltered assemblies are NOT" >&2
+		echo "       passed to OrthoPhyl." >&2
+		exit 1
+	fi
+	if [ "$n_stats" -ne "$n_input" ]
+	then
+		echo "ERROR: CheckM1 stats row count ($n_stats) does not match the number of" >&2
+		echo "       input assemblies ($n_input). CheckM1 likely crashed on some genomes." >&2
 		echo "       Aborting so partially-filtered assemblies are NOT passed to OrthoPhyl." >&2
 		exit 1
 	fi
