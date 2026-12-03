@@ -20,15 +20,13 @@ AUTHOR earlm@lanl.gov
     {{ checkm2_db_path }} /opt/uniref100.KO.1.dmnd.staged
 
     # CheckM1's reference data (~1.8 GB tarball, checkm_data_2015_01_16.tar.gz)
-    #   is staged the same way, for the same reason: checkm-genome's own
-    #   post-link.sh (run during the `micromamba create` below) downloads this
-    #   from Zenodo unless $CHECKM_DATA_PATH already points at a local copy of
-    #   the tarball -- so without staging it, every build would silently fetch
-    #   ~1.8 GB over the network. REQUIRED build-arg, no fallback:
+    #   is staged the same way, for the same reason: without staging a local
+    #   copy, the %post step below would need to fetch ~1.8 GB from Zenodo.
+    #   REQUIRED build-arg, no fallback:
     #     singularity build --build-arg checkm1_data_path=/path/to/checkm_data_2015_01_16.tar.gz OrthoPhyl.sif Singularity.OP.v3.3.recipe
-    #   Unlike the CheckM2 DB above, this stays a flat tarball -- post-link.sh
-    #   wants $CHECKM_DATA_PATH pointing at the .tar.gz FILE itself (it does
-    #   the sha256 check and extraction, not us).
+    #   Stays a flat tarball here -- the %post step extracts it and calls
+    #   `checkm data setRoot` explicitly (checkm-genome's own post-link hook
+    #   that would normally do this doesn't fire under micromamba).
     {{ checkm1_data_path }} /opt/checkm_data_2015_01_16.tar.gz.staged
 
 %post
@@ -41,12 +39,10 @@ AUTHOR earlm@lanl.gov
     apt-get install -y python3 pip libgl1
     apt-get install -y wget zip bc procps
     apt-get install -y patchelf
-    # maven + default-jdk: build-time only, used below to `mvn package` VIGOR4
-    #   from source (not a conda/bioconda package -- confirmed no bioconda/
-    #   conda-forge "vigor*" package exists). Runtime execution instead uses
-    #   the viral_annot env's own openjdk (see control_file.paths'
-    #   viral_env_run), so this apt JDK is not referenced after the build.
-    apt-get install -y maven default-jdk
+    # unzip: not otherwise pulled in by anything above -- needed both for the
+    #   ASTRAL release zip further down and the prebuilt VIGOR4 distribution
+    #   zip fetched in the VIGOR4 %post block below.
+    apt-get install -y unzip
     apt-get clean
 
 %post
@@ -68,9 +64,6 @@ AUTHOR earlm@lanl.gov
     #   too for a reproducible build rather than left to float.
     #   openjdk is pinned explicitly for security patching rather than left to
     #   whatever transitive version checkm-genome happens to pull in.
-    #   $CHECKM_DATA_PATH points checkm-genome's post-link hook (which runs as
-    #   part of this `micromamba create`) at the tarball staged by %files
-    #   above, so it copies locally instead of fetching ~1.8 GB from Zenodo.
     #   IMPORTANT: putting a `checkm` binary on PATH flips --qc-tool auto's
     #   default inside this container from checkm2 to checkm1 (see CLAUDE.md's
     #   "Genome QC engine" section) -- pass --qc-tool checkm2 explicitly to
@@ -82,8 +75,25 @@ AUTHOR earlm@lanl.gov
         echo "  singularity build --build-arg checkm1_data_path=/path/to/checkm_data_2015_01_16.tar.gz ..." >&2
         exit 1
     fi
-    CHECKM_DATA_PATH="$staged_checkm1_data" micromamba create --yes -n gather_genomes -c bioconda -c conda-forge checkm2 "checkm-genome=1.4.0" "python=3.12" "openjdk=25" bbmap entrez-direct ncbi-datasets-cli pytest
+    micromamba create --yes -n gather_genomes -c bioconda -c conda-forge checkm2 "checkm-genome=1.4.0" "python=3.12" "openjdk=25" bbmap entrez-direct ncbi-datasets-cli pytest
+    # checkm-genome's own post-link hook normally extracts $CHECKM_DATA_PATH
+    #   and calls `checkm data setRoot` for us (see README.md) -- but
+    #   micromamba does not reliably execute conda packages' post-link/
+    #   pre-unlink scripts the way conda/mamba do, so that hook silently never
+    #   fires here. Do both steps ourselves instead of trusting it happened.
+    #   The tarball's top level IS the data dir (no wrapping folder), matching
+    #   upstream's own extraction instructions.
+    checkm1_data_dir=/opt/checkm_data_2015_01_16
+    mkdir -p "$checkm1_data_dir"
+    tar -xzf "$staged_checkm1_data" -C "$checkm1_data_dir"
     rm -f "$staged_checkm1_data"
+    micromamba run -n gather_genomes checkm data setRoot "$checkm1_data_dir"
+    checkm1_data_config=/opt/conda/envs/gather_genomes/lib/python3.12/site-packages/checkm/DATA_CONFIG
+    if [ ! -s "$checkm1_data_config" ]; then
+        echo "FATAL: 'checkm data setRoot $checkm1_data_dir' did not populate $checkm1_data_config" >&2
+        echo "  -- CheckM1 would fail at runtime with a read-only-filesystem permission error." >&2
+        exit 1
+    fi
     # Separate env for --annotator viral (VADR + VIGOR4 fallback). Kept apart
     #   from both base and gather_genomes on purpose: VADR pins its own
     #   infernal/hmmer/blast versions, different from base's -- installing it
@@ -100,24 +110,39 @@ AUTHOR earlm@lanl.gov
 
 %post
     # VIGOR4 (--annotator viral's fallback when no VADR model library
-    #   classifies a genome): not a conda/bioconda package, so build it from
-    #   source and unpack the resulting release layout (bin/vigor4 launcher,
-    #   lib/*.jar, config/vigor.ini) into the viral_annot env, mirroring
-    #   exactly what a host install does (see orthophyl_viral_env.yml).
+    #   classifies a genome): not a conda/bioconda package. Building it from
+    #   source needs a JDK 11 (Lombok's annotation processor breaks under
+    #   JDK 16+'s JPMS strong encapsulation) and a log4j-version override
+    #   (VIGOR4's pom.xml pins 2.17.0, CVE-2021-44832) -- involved enough
+    #   that we do it ONCE ourselves and publish the result, rather than
+    #   repeating a JDK11+Maven build in every container build / host
+    #   install. Just download + verify + unzip that prebuilt release here.
+    #   VIGOR4 is GPL-3.0; this is an unmodified build from public source
+    #   (commit 6ccb36e) -- see the bundled ORTHOPHYL_BUILD_NOTES.txt /
+    #   LICENSE.txt for provenance, and orthophyl_viral_env.yml for the
+    #   from-source build command if this release ever needs refreshing
+    #   (newer log4j, newer VIGOR4 commit, etc).
     #   bin/vigor4 is self-locating (finds its own lib/*.jar and
     #   config/vigor.ini relative to its own resolved path), so it works
     #   unmodified from this install location.
-    cd /opt
-    git clone https://github.com/JCVenterInstitute/VIGOR4.git
-    cd VIGOR4
-    mvn package -DskipTests
-    release_dir=$(find target -maxdepth 1 -type d -name "vigor-*" | head -1)
+    vigor4_zip="vigor-4.1.20250430-140116-6ccb36e-log4j2.25.1.zip"
+    vigor4_url="https://github.com/eamiddlebrook/OrthoPhyl/releases/download/vigor4-6ccb36e-log4j2.25.1/${vigor4_zip}"
+    vigor4_sha256="35cf0a21a783f304ca2fff197ce3a1be2bf49d425c9cd133e7e52a5e0a709e21"
+    cd /tmp
+    wget -q "$vigor4_url" -O "$vigor4_zip"
+    echo "${vigor4_sha256}  ${vigor4_zip}" | sha256sum -c -
+    mkdir -p /tmp/vigor4_unpack
+    unzip -q "$vigor4_zip" -d /tmp/vigor4_unpack
+    release_dir=$(find /tmp/vigor4_unpack -maxdepth 1 -type d -name "vigor-*" | head -1)
+    if [ -z "$release_dir" ]; then
+        echo "FATAL: unzipped $vigor4_zip but found no vigor-*/ directory inside -- check the release asset layout." >&2
+        exit 1
+    fi
     mkdir -p /opt/conda/envs/viral_annot/opt/vigor4
     cp -r "$release_dir"/* /opt/conda/envs/viral_annot/opt/vigor4/
+    rm -rf /tmp/vigor4_unpack "$vigor4_zip"
     ln -s /opt/conda/envs/viral_annot/opt/vigor4/bin/vigor4 /opt/conda/envs/viral_annot/bin/vigor4
     chmod --recursive a+rw /opt/conda/envs/viral_annot/opt/vigor4
-    cd /opt
-    rm -rf VIGOR4
     # VADR models (--vadr-models) and VIGOR_DB reference proteins
     #   (--vigor-db-dir) are deliberately NOT baked into the image here --
     #   both are supplied at runtime via bind-mounted host paths pointed at

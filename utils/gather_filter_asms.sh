@@ -1046,13 +1046,27 @@ get_stats_with_checkM1 () {
 		echo "Unknown checkM input type" && exit
 	fi
 
-	mkdir "$checkM_dir"
+	# A prior attempt that died at/after the `checkm lineage_wf` call below
+	#   (e.g. the data-root setup failure this function's caller guards
+	#   against, or an OOM kill on one batch) leaves $checkM_dir behind with
+	#   some batches already successfully completed. Resume rather than wipe:
+	#   re-batch idempotently (mkdir -p / ln -sf, safe to repeat as long as
+	#   $checkM_input hasn't changed between attempts -- the caller's contract
+	#   is that it doesn't), then skip any batch that already has a valid
+	#   quality_report.tsv in the execution loop below.
+	mkdir -p "$checkM_dir"
 	cd "$checkM_dir" || exit
 
 	# Split assemblies into $checkm1_batch_size-genome subsets via symlinks,
 	#   mirroring the pre-CheckM2 script's manual batching (same reasoning,
 	#   different knob: that script bounded pplacer's RAM this way, this one
-	#   bounds gPlace's).
+	#   bounds gPlace's). -r (relative) matters here: $I is absolute and
+	#   embeds whatever $wd string this invocation was given, which can be a
+	#   host path from a run outside any container. A plain `ln -s` bakes
+	#   that absolute string in, so the link dangles if a later resume reads
+	#   it back through a different bind mount (e.g. host path vs this
+	#   container's /databases). A relative link only encodes the path from
+	#   batch_K/ to assemblies_all.TMP/, which is invariant across mounts.
 	J=0
 	K=0
 	for I in $(ls "$checkM_input"/*."$suffix")
@@ -1060,22 +1074,33 @@ get_stats_with_checkM1 () {
 		if [ $((J % checkm1_batch_size)) -eq 0 ]
 		then
 			K=$((K+1))
-			mkdir "$checkM_dir"/batch_${K}
+			mkdir -p "$checkM_dir"/batch_${K}
 			cd "$checkM_dir"/batch_${K} || exit
 		fi
-		ln -s "$I" ./
+		ln -sfr "$I" ./
 		J=$((J+1))
 	done
 	cd "$checkM_dir" || exit
 
 	# checkm lineage_wf refuses to write into an existing output dir, unlike
 	#   CheckM2's --force, so each batch_N_out is created fresh by the call
-	#   itself -- do not mkdir it ahead of time.
+	#   itself -- do not mkdir it ahead of time. On resume, a batch whose
+	#   output dir already has a valid report is done; skip it. A batch
+	#   whose output dir exists but has no valid report is a stale/partial
+	#   attempt (crash, OOM kill) -- clear just that one dir before retrying.
 	J=1
 	while [ $J -le $K ]
 	do
 		batch_in="$checkM_dir"/batch_${J}
 		batch_out="$checkM_dir"/batch_${J}_out
+		batch_report="${batch_out}/quality_report.tsv"
+		if [ -s "$batch_report" ]
+		then
+			echo "  CheckM1 batch $J of $K already has a valid report -- resuming past it."
+			J=$((J+1))
+			continue
+		fi
+		rm -rf "$batch_out"
 		echo "  Running CheckM1 batch $J of $K with args: ${checkM_args}"
 		checkm lineage_wf ${checkM_args} "$batch_in" "$batch_out"
 		checkm_rc=$?
@@ -1097,7 +1122,6 @@ get_stats_with_checkM1 () {
 			echo "       Aborting so unfiltered assemblies are NOT passed to OrthoPhyl." >&2
 			exit 1
 		fi
-		batch_report="${batch_out}/quality_report.tsv"
 		if [ ! -s "$batch_report" ]
 		then
 			echo "ERROR: CheckM1 batch $J of $K produced no report output:" >&2

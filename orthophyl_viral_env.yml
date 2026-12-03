@@ -11,14 +11,51 @@
 # Recreate with: mamba env create -n viral_annot -f orthophyl_viral_env.yml
 #
 # VIGOR4 itself is NOT a conda package (confirmed: no bioconda/conda-forge
-# "vigor*" package exists) and is therefore NOT listed below. After creating
-# this env, build/install it manually from the public JCVenterInstitute repos
-# and expose it on this env's PATH:
-#   git clone https://github.com/JCVenterInstitute/VIGOR4.git && cd VIGOR4 && mvn package
-#   -> unpack the resulting target/vigor-<version>/ release layout
-#      (bin/vigor4 launcher, lib/*.jar, config/vigor.ini) to
-#      $CONDA_PREFIX/opt/vigor4, then:
-#        ln -s $CONDA_PREFIX/opt/vigor4/bin/vigor4 $CONDA_PREFIX/bin/vigor4
+# "vigor*" package exists). It's also not something you should build
+# yourself just to try OrthoPhyl -- VIGOR4's Lombok-based build needs a
+# pinned JDK 11 (Lombok's annotation processor reflects into internal
+# com.sun.tools.javac.* packages, which JDK 16+'s JPMS strong encapsulation
+# blocks -- confirmed to fail even with `--add-opens`) and a log4j-version
+# override (VIGOR4's pom.xml pins 2.17.0, CVE-2021-44832). So this is built
+# ONCE and published as a GitHub release asset; just download it:
+#
+#   wget https://github.com/eamiddlebrook/OrthoPhyl/releases/download/vigor4-6ccb36e-log4j2.25.1/vigor-4.1.20250430-140116-6ccb36e-log4j2.25.1.zip
+#   echo "35cf0a21a783f304ca2fff197ce3a1be2bf49d425c9cd133e7e52a5e0a709e21  vigor-4.1.20250430-140116-6ccb36e-log4j2.25.1.zip" | sha256sum -c -
+#   unzip vigor-4.1.20250430-140116-6ccb36e-log4j2.25.1.zip
+#   mv vigor-4.1.20250430-140116-6ccb36e $CONDA_PREFIX/opt/vigor4
+#   ln -s $CONDA_PREFIX/opt/vigor4/bin/vigor4 $CONDA_PREFIX/bin/vigor4
+#
+# bin/vigor4 is self-locating (finds its own lib/*.jar and config/vigor.ini
+# relative to its own resolved path), so it works unmodified from wherever
+# you put it. This is an unmodified build of public GPL-3.0 source (see
+# LICENSE.txt / ORTHOPHYL_BUILD_NOTES.txt inside the zip for the exact
+# source commit and build command). Mirrors Singularity.OP.v3.3.recipe's
+# VIGOR4 %post block exactly -- keep both in sync if this release changes.
+#
+# To refresh this release (newer VIGOR4 commit, newer log4j, etc.) instead
+# of using the one above, build it yourself:
+#   1. Throwaway JDK 11 + Maven (build-only, not a runtime dep):
+#        mamba create -n vigor4_build -c conda-forge openjdk=11 maven
+#        mamba run -n vigor4_build <everything below>
+#        mamba env remove -n vigor4_build
+#   2. git clone https://github.com/JCVenterInstitute/VIGOR4.git && cd VIGOR4
+#   3. mvn package -DskipTests -Dlog4j-version=2.25.1
+#      (check https://search.maven.org/artifact/org.apache.logging.log4j/log4j-core
+#      for a newer 2.x release -- the 2.x line has stayed API-stable for
+#      VIGOR4's plain Logger/LogManager usage, so any current 2.x should build)
+#   4. This produces target/vigor-<version>.zip (a ZIP, via
+#      maven-assembly-plugin's make-zip execution -- NOT an already-unpacked
+#      directory, despite the "vigor-*" name pattern looking like one).
+#      Unzip it, add LICENSE.txt/COPYING.txt and a build-notes file (source
+#      commit, build command, date) into the release dir, re-zip, and
+#      publish as a new GitHub release asset -- then update the wget URL/
+#      sha256 above and in Singularity.OP.v3.3.recipe to match.
+#   Afterwards, purge the stale
+#   ~/.m2/repository/org/apache/logging/log4j/{log4j-core,log4j-api}/2.17.0/
+#   cache dirs if present (Maven re-fetches the new version on the next
+#   build; check first with `grep -rl 2.17.0 **/pom.xml` across any other
+#   local Maven projects before deleting, in case something else pinned
+#   that exact version).
 #   git clone https://github.com/JCVenterInstitute/VIGOR_DB.git
 #      -> a reference-database clone (Reference_DBs/*_db + *_db.ini per virus
 #         family); point --vigor-db-dir at its Reference_DBs/ at runtime, or

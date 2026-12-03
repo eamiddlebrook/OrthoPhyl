@@ -399,7 +399,10 @@ CHECK_GENOME_QUALITY () {
 			cd $checkM_out/prots_${K}
 		fi
 		# make simlinks for assembly/proteome subsets
-		ln -s $I ./
+		# -r so the symlink target stays relative instead of baking in
+		#   $store's absolute path -- see gather_filter_asms.sh's CheckM1
+		#   batching for the host-vs-container-mount failure this avoids.
+		ln -sr $I ./
 		J=$((J+1))
 	done
 

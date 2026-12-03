@@ -196,8 +196,11 @@ filter_by_taxon () {
                 found_acc=$(basename "$genome_file" | sed 's/\.[^.]*$//' | sed 's/_genomic$//')
                 echo "$found_acc" >> assemblies_found.names
                 
-                # Create symlink in working directory
-                ln -sf "$genome_file" assemblies_datasets_uniq/${found_acc}.fna.gz
+                # Create symlink in working directory. -r keeps the link
+                #   relative instead of baking in $genome_file's absolute
+                #   path, which can be host-rooted if $genomes_dir came from
+                #   outside this invocation's container mount.
+                ln -sfr "$genome_file" assemblies_datasets_uniq/${found_acc}.fna.gz
                 found=true
                 break
             fi
