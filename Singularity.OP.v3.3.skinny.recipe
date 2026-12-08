@@ -255,8 +255,8 @@ VARIANT skinny -- no baked-in QC reference databases, see %help
     Run this ONCE, against any writable host directory (bind-mounted in, as
     below) or a bare host with the gather_genomes conda env active:
 
-        apptainer exec --bind /host/qc_dbs:/host/qc_dbs OrthoPhyl.v3.3.skinny.sif \
-            bash /opt/gits/OrthoPhyl/utils/download_qc_databases.sh /host/qc_dbs
+        apptainer exec --bind /host/qc_dbs:/opt/qc_databases OrthoPhyl.v3.3.skinny.sif \
+            bash /opt/gits/OrthoPhyl/utils/download_qc_databases.sh /opt/qc_databases
 
     -- Every later run: bind-mount the downloaded databases --
     No extra --env flags needed -- CHECKM2DB/CHECKM_DATA_PATH already point

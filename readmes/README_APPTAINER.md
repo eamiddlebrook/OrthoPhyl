@@ -90,14 +90,16 @@ bind-mounted writable directory:
 
 ```bash
 mkdir -p /host/qc_dbs
-apptainer exec --bind /host/qc_dbs:/host/qc_dbs OrthoPhyl.v3.3.skinny.sif \
-    bash /opt/gits/OrthoPhyl/utils/download_qc_databases.sh /host/qc_dbs
+apptainer exec --bind /host/qc_dbs:/opt/qc_databases OrthoPhyl.v3.3.skinny.sif \
+    bash /opt/gits/OrthoPhyl/utils/download_qc_databases.sh /opt/qc_databases
 ```
 
-This lays the directory out as `/host/qc_dbs/CheckM2_database/uniref100.KO.1.dmnd`
-and `/host/qc_dbs/checkm_data_2015_01_16/...` -- exactly what the skinny
-image expects at `/opt/qc_databases`. From then on, bind-mount it on every
-run and no extra `--env` flags are needed:
+This downloads straight into the same `/opt/qc_databases` mount point the
+image already expects at runtime -- it lays the directory out as
+`/opt/qc_databases/CheckM2_database/uniref100.KO.1.dmnd` and
+`/opt/qc_databases/checkm_data_2015_01_16/...`, which lands on the host at
+`/host/qc_dbs/...` through the bind mount. From then on, bind-mount the same
+host directory on every run and no extra `--env` flags are needed:
 
 ```bash
 apptainer exec \
