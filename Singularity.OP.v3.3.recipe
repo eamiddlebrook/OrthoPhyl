@@ -29,6 +29,15 @@ AUTHOR earlm@lanl.gov
     #   that would normally do this doesn't fire under micromamba).
     {{ checkm1_data_path }} /opt/checkm_data_2015_01_16.tar.gz.staged
 
+    # VIGOR4 (--annotator viral's fallback tool, built from source with a
+    #   log4j 2.17.0->2.25.1 override for CVE-2021-44832 -- see
+    #   orthophyl_viral_env.yml for the build command). Not published as a
+    #   GitHub release -- staged from a HOST copy the same way as the two QC
+    #   databases above, since only one person builds this image for now.
+    #   REQUIRED build-arg:
+    #     singularity build --build-arg vigor4_zip_path=/path/to/vigor-4.1.20250430-140116-6ccb36e-log4j2.25.1.zip ...
+    {{ vigor4_zip_path }} /opt/vigor4_release.zip.staged
+
 %post
     # save when the container was built
     NOW=`date`
@@ -41,7 +50,7 @@ AUTHOR earlm@lanl.gov
     apt-get install -y patchelf
     # unzip: not otherwise pulled in by anything above -- needed both for the
     #   ASTRAL release zip further down and the prebuilt VIGOR4 distribution
-    #   zip fetched in the VIGOR4 %post block below.
+    #   zip unpacked in the VIGOR4 %post block below.
     apt-get install -y unzip
     apt-get clean
 
@@ -110,39 +119,49 @@ AUTHOR earlm@lanl.gov
 
 %post
     # VIGOR4 (--annotator viral's fallback when no VADR model library
-    #   classifies a genome): not a conda/bioconda package. Building it from
-    #   source needs a JDK 11 (Lombok's annotation processor breaks under
-    #   JDK 16+'s JPMS strong encapsulation) and a log4j-version override
-    #   (VIGOR4's pom.xml pins 2.17.0, CVE-2021-44832) -- involved enough
-    #   that we do it ONCE ourselves and publish the result, rather than
-    #   repeating a JDK11+Maven build in every container build / host
-    #   install. Just download + verify + unzip that prebuilt release here.
-    #   VIGOR4 is GPL-3.0; this is an unmodified build from public source
-    #   (commit 6ccb36e) -- see the bundled ORTHOPHYL_BUILD_NOTES.txt /
-    #   LICENSE.txt for provenance, and orthophyl_viral_env.yml for the
-    #   from-source build command if this release ever needs refreshing
-    #   (newer log4j, newer VIGOR4 commit, etc).
-    #   bin/vigor4 is self-locating (finds its own lib/*.jar and
-    #   config/vigor.ini relative to its own resolved path), so it works
-    #   unmodified from this install location.
-    vigor4_zip="vigor-4.1.20250430-140116-6ccb36e-log4j2.25.1.zip"
-    vigor4_url="https://github.com/eamiddlebrook/OrthoPhyl/releases/download/vigor4-6ccb36e-log4j2.25.1/${vigor4_zip}"
-    vigor4_sha256="35cf0a21a783f304ca2fff197ce3a1be2bf49d425c9cd133e7e52a5e0a709e21"
-    cd /tmp
-    wget -q "$vigor4_url" -O "$vigor4_zip"
-    echo "${vigor4_sha256}  ${vigor4_zip}" | sha256sum -c -
+    #   classifies a genome): not a conda/bioconda package. Built from
+    #   source with a log4j-version override (VIGOR4's pom.xml pins 2.17.0,
+    #   CVE-2021-44832) and a pinned JDK 11 (Lombok's annotation processor
+    #   breaks under JDK 16+'s JPMS strong encapsulation) -- see
+    #   orthophyl_viral_env.yml for the exact build command. VIGOR4 is
+    #   GPL-3.0; this is an unmodified build from public source (commit
+    #   6ccb36e) -- see the zip's bundled ORTHOPHYL_BUILD_NOTES.txt /
+    #   LICENSE.txt for provenance. bin/vigor4 is self-locating (finds its
+    #   own lib/*.jar and config/vigor.ini relative to its own resolved
+    #   path), so it works unmodified from wherever it's installed.
+    #
+    #   Not published as a GitHub release -- staged from a HOST copy via the
+    #   %files section above instead (same pattern as the two QC databases),
+    #   since only one person builds this image for now. Hard-fails like
+    #   those two if the build-arg wasn't passed or the staged file doesn't
+    #   match the expected hash -- rebuild the zip per orthophyl_viral_env.yml
+    #   if this check ever fails after an intentional VIGOR4/log4j refresh,
+    #   and update vigor4_sha256 below to match.
+    staged_vigor4_zip=/opt/vigor4_release.zip.staged
+    vigor4_sha256="ff328e6cd8638285f6b6fa437a102e60dcd2318e40848cc723ed2655ecfddaee"
+    if [ ! -s "$staged_vigor4_zip" ]; then
+        echo "FATAL: VIGOR4 release zip not found at $staged_vigor4_zip" >&2
+        echo "  -- the %files section's build-arg vigor4_zip_path was likely not set. Build with:" >&2
+        echo "  singularity build --build-arg vigor4_zip_path=/path/to/vigor-4.1.20250430-140116-6ccb36e-log4j2.25.1.zip ..." >&2
+        exit 1
+    fi
+    if ! echo "${vigor4_sha256}  ${staged_vigor4_zip}" | sha256sum -c - >/dev/null 2>&1; then
+        echo "FATAL: staged VIGOR4 zip sha256 does not match expected $vigor4_sha256" >&2
+        echo "  -- rebuild it per orthophyl_viral_env.yml, or check vigor4_zip_path points at the right file." >&2
+        exit 1
+    fi
     mkdir -p /tmp/vigor4_unpack
-    unzip -q "$vigor4_zip" -d /tmp/vigor4_unpack
+    unzip -q "$staged_vigor4_zip" -d /tmp/vigor4_unpack
     release_dir=$(find /tmp/vigor4_unpack -maxdepth 1 -type d -name "vigor-*" | head -1)
     if [ -z "$release_dir" ]; then
-        echo "FATAL: unzipped $vigor4_zip but found no vigor-*/ directory inside -- check the release asset layout." >&2
+        echo "FATAL: unzipped VIGOR4 release but found no vigor-*/ directory inside." >&2
         exit 1
     fi
     mkdir -p /opt/conda/envs/viral_annot/opt/vigor4
     cp -r "$release_dir"/* /opt/conda/envs/viral_annot/opt/vigor4/
-    rm -rf /tmp/vigor4_unpack "$vigor4_zip"
     ln -s /opt/conda/envs/viral_annot/opt/vigor4/bin/vigor4 /opt/conda/envs/viral_annot/bin/vigor4
     chmod --recursive a+rw /opt/conda/envs/viral_annot/opt/vigor4
+    rm -rf /tmp/vigor4_unpack "$staged_vigor4_zip"
     # VADR models (--vadr-models) and VIGOR_DB reference proteins
     #   (--vigor-db-dir) are deliberately NOT baked into the image here --
     #   both are supplied at runtime via bind-mounted host paths pointed at

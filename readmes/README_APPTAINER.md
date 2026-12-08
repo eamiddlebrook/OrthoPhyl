@@ -34,12 +34,13 @@ mv orthophyl_latest.sif OrthoPhyl.v3.3.sif
 
 ### Building the Container Yourself
 
-The recipe is `Singularity.OP.v3.3.recipe` at the repo root. It stages two large reference-data files from pre-downloaded host copies (to avoid network fetches on every build) via **required** build-args — CheckM2's DIAMOND database and CheckM1's reference-data tarball:
+The recipe is `Singularity.OP.v3.3.recipe` at the repo root. It stages three files from pre-downloaded host copies (to avoid network fetches on every build) via **required** build-args — CheckM2's DIAMOND database, CheckM1's reference-data tarball, and the prebuilt VIGOR4 release zip:
 
 ```bash
 apptainer build \
     --build-arg checkm2_db_path=/path/to/CheckM2_database/uniref100.KO.1.dmnd \
     --build-arg checkm1_data_path=/path/to/checkm_data_2015_01_16.tar.gz \
+    --build-arg vigor4_zip_path=/path/to/vigor-4.1.20250430-140116-6ccb36e-log4j2.25.1.zip \
     OrthoPhyl.v3.3.sif \
     Singularity.OP.v3.3.recipe
 ```
@@ -48,6 +49,73 @@ apptainer build \
 (`checkm_data_2015_01_16.tar.gz`, from [Zenodo](https://zenodo.org/record/7401545));
 `checkm-genome`'s install-time hook validates and extracts it during the
 build.
+
+`vigor4_zip_path` must point at a VIGOR4 release built per
+`orthophyl_viral_env.yml` (JDK 11 + Maven, `mvn package -DskipTests
+-Dlog4j-version=2.25.1` — overriding the log4j dependency VIGOR4's own
+`pom.xml` pins at 2.17.0, affected by CVE-2021-44832). This isn't published
+as a GitHub release asset — it's staged from a host copy like the two QC
+databases, since only one person builds this image for now; the `%post`
+step verifies its sha256 against the value hardcoded in the recipe and
+fails the build if it doesn't match.
+
+### Skinny Build (no baked-in QC databases)
+
+`Singularity.OP.v3.3.skinny.recipe` is identical to the full recipe except it
+does **not** bake in CheckM2's DIAMOND database (~2.9 GB) or CheckM1's
+reference-data tarball (~1.8 GB) -- together the bulk of the full image's
+size. Both QC engines' tools are still installed; only their reference data
+is left for you to fetch once and bind-mount at runtime. Use this when image
+size/transfer matters more than a fully self-contained single file (e.g.
+pushing to a registry with size limits, or many hosts pulling the same
+image over a slow link).
+
+Build it with no `checkm2_db_path`/`checkm1_data_path` build-args at all —
+`vigor4_zip_path` is still required, the same as the full recipe (VIGOR4
+is small and infrequently rebuilt, so the skinny/full split doesn't apply
+to it):
+
+```bash
+apptainer build \
+    --build-arg vigor4_zip_path=/path/to/vigor-4.1.20250430-140116-6ccb36e-log4j2.25.1.zip \
+    OrthoPhyl.v3.3.skinny.sif \
+    Singularity.OP.v3.3.skinny.recipe
+```
+
+One-time setup, per host (or per persistent storage location): download both
+databases into a directory with the bundled helper script. This needs
+`checkm2` on `PATH` for the CheckM2 half, which the skinny image itself
+provides, so it's easiest to run through the container against a
+bind-mounted writable directory:
+
+```bash
+mkdir -p /host/qc_dbs
+apptainer exec --bind /host/qc_dbs:/host/qc_dbs OrthoPhyl.v3.3.skinny.sif \
+    bash /opt/gits/OrthoPhyl/utils/download_qc_databases.sh /host/qc_dbs
+```
+
+This lays the directory out as `/host/qc_dbs/CheckM2_database/uniref100.KO.1.dmnd`
+and `/host/qc_dbs/checkm_data_2015_01_16/...` -- exactly what the skinny
+image expects at `/opt/qc_databases`. From then on, bind-mount it on every
+run and no extra `--env` flags are needed:
+
+```bash
+apptainer exec \
+    --bind /host/qc_dbs:/opt/qc_databases \
+    --bind /data:/data \
+    OrthoPhyl.v3.3.skinny.sif \
+    bash /opt/gits/OrthoPhyl/OrthoPhyl.sh -g /data/genomes -s /data/output -t 32
+```
+
+Forgetting that bind mount leaves `/opt/qc_databases` empty inside the image
+-- genome QC will fail with a missing-database error from checkm2/checkm
+rather than silently skipping it. `TESTER_fasttest`/`TESTER_chloroplast`
+don't run genome QC, so they work on the skinny image with no bind mount at
+all; `TESTER` (full bacterial genomes) does.
+
+The same `download_qc_databases.sh` script also works on a bare host (no
+container) with the `gather_genomes` conda env active -- it prints
+`CHECKM2DB`/`CHECKM_DATA_PATH` export lines at the end for that case.
 
 ### Container Structure
 

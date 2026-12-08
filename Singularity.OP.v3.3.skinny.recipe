@@ -1,0 +1,322 @@
+Bootstrap: docker
+From: mambaorg/micromamba
+
+%labels
+AUTHOR earlm@lanl.gov
+VARIANT skinny -- no baked-in QC reference databases, see %help
+
+%files
+    # VIGOR4 (--annotator viral's fallback tool, built from source with a
+    #   log4j 2.17.0->2.25.1 override for CVE-2021-44832 -- see
+    #   orthophyl_viral_env.yml for the build command). Not published as a
+    #   GitHub release -- staged from a HOST copy, same as the full recipe
+    #   (unlike the two QC databases, this is small enough and infrequently
+    #   rebuilt enough that the skinny/full split doesn't apply to it).
+    #   REQUIRED build-arg:
+    #     singularity build --build-arg vigor4_zip_path=/path/to/vigor-4.1.20250430-140116-6ccb36e-log4j2.25.1.zip ...
+    {{ vigor4_zip_path }} /opt/vigor4_release.zip.staged
+
+%post
+    # save when the container was built
+    NOW=`date`
+    echo "export NOW=\"${NOW}\"" >> $SINGULARITY_ENVIRONMENT
+
+    apt-get update
+    apt-get install -y build-essential git
+    apt-get install -y python3 pip libgl1
+    apt-get install -y wget zip bc procps
+    apt-get install -y patchelf
+    # unzip: not otherwise pulled in by anything above -- needed both for the
+    #   ASTRAL release zip further down and the prebuilt VIGOR4 distribution
+    #   zip unpacked in the VIGOR4 %post block below.
+    apt-get install -y unzip
+    apt-get clean
+
+%post
+    # instal conda and conda packages
+    # python=3.12 pinned to match orthophyl_env.2.2.1.yml's dev env -- ete3's
+    #   webplugin submodule (imported unconditionally by ete3/__init__.py) does
+    #   `import cgi`, which was removed from the stdlib in Python 3.13 (PEP 594).
+    #   Without this pin, micromamba resolves whatever the latest Python is at
+    #   build time, silently breaking every `import ete3` in the pipeline.
+    micromamba install --yes --name base --channel bioconda --channel conda-forge python=3.12 prodigal orthofinder=2.5.4 bbmap=39.01 fasttree hmmer mash prodigal ete3 raxml trimal r-essentials scipy iqtree pytest matplotlib
+    # SKINNY BUILD: this env still carries both QC engines' TOOLS (CheckM2,
+    #   CheckM 1.4.0 + gPlace) -- same as the full recipe -- but deliberately
+    #   does NOT bake in either engine's reference database. Those are ~2.9 GB
+    #   (CheckM2's DIAMOND DB) and ~1.8 GB (CheckM1's data tarball), by far the
+    #   largest pieces of the full image. Fetch them ONCE into a host
+    #   directory with utils/download_qc_databases.sh and bind-mount that
+    #   directory at /opt/qc_databases on every run -- see %help and
+    #   readmes/README_APPTAINER.md's "Skinny Build" section. This env never
+    #   imports ete3, so the base env's python=3.12 pin above isn't inherited
+    #   here -- but as of checkm-genome 1.4.0 + current bioconda/conda-forge,
+    #   checkm2 and checkm-genome resolve together fine under an explicit
+    #   python=3.12 pin (verified against live channel data 2026-11-30), so
+    #   it's pinned here too for a reproducible build rather than left to
+    #   float. openjdk is pinned explicitly for security patching rather than
+    #   left to whatever transitive version checkm-genome happens to pull in.
+    #   IMPORTANT: putting a `checkm` binary on PATH flips --qc-tool auto's
+    #   default inside this container from checkm2 to checkm1 (see CLAUDE.md's
+    #   "Genome QC engine" section) -- pass --qc-tool checkm2 explicitly to
+    #   keep the old DIAMOND-based behavior. Either way, QC will fail until
+    #   the matching reference database is bind-mounted (see above).
+    micromamba create --yes -n gather_genomes -c bioconda -c conda-forge checkm2 "checkm-genome=1.4.0" "python=3.12" "openjdk=25" bbmap entrez-direct ncbi-datasets-cli pytest
+    # Mount points for the host-downloaded reference databases. Left empty
+    #   here on purpose -- bind-mount utils/download_qc_databases.sh's output
+    #   directory at /opt/qc_databases to populate them at runtime. CheckM1
+    #   needs no build-time setRoot step (unlike the full recipe): it honors
+    #   the CHECKM_DATA_PATH environment variable at runtime (checked in
+    #   checkm/checkmData.py), which %environment below points at this same
+    #   path, so no read-only-image config write is needed.
+    mkdir -p /opt/qc_databases/CheckM2_database /opt/qc_databases/checkm_data_2015_01_16
+    # Separate env for --annotator viral (VADR + VIGOR4 fallback). Kept apart
+    #   from both base and gather_genomes on purpose: VADR pins its own
+    #   infernal/hmmer/blast versions, different from base's -- installing it
+    #   into a shared env is conda-resolvable but touches those shared package
+    #   versions (same leak class as the earlier ReLeaf/mafft container
+    #   env-leak incident). Tools here are reached only via control_file.paths'
+    #   viral_env_run command prefix, never put on PATH alongside base. See
+    #   orthophyl_viral_env.yml for the full pinned host-env equivalent.
+    micromamba create --yes -n viral_annot -c bioconda -c conda-forge vadr exonerate openjdk diamond
+    micromamba clean --all --yes
+    chmod --recursive a+rw /opt/conda/bin/*
+    chmod --recursive a+rw /opt/conda/envs/gather_genomes/bin
+    chmod --recursive a+rw /opt/conda/envs/viral_annot/bin
+    chmod --recursive a+rw /opt/qc_databases
+
+%post
+    # VIGOR4 (--annotator viral's fallback when no VADR model library
+    #   classifies a genome): not a conda/bioconda package. Built from
+    #   source with a log4j-version override (VIGOR4's pom.xml pins 2.17.0,
+    #   CVE-2021-44832) and a pinned JDK 11 (Lombok's annotation processor
+    #   breaks under JDK 16+'s JPMS strong encapsulation) -- see
+    #   orthophyl_viral_env.yml for the exact build command. VIGOR4 is
+    #   GPL-3.0; this is an unmodified build from public source (commit
+    #   6ccb36e) -- see the zip's bundled ORTHOPHYL_BUILD_NOTES.txt /
+    #   LICENSE.txt for provenance. bin/vigor4 is self-locating (finds its
+    #   own lib/*.jar and config/vigor.ini relative to its own resolved
+    #   path), so it works unmodified from wherever it's installed.
+    #
+    #   Not published as a GitHub release -- staged from a HOST copy via the
+    #   %files section above instead, since only one person builds this
+    #   image for now. Hard-fails if the build-arg wasn't passed or the
+    #   staged file doesn't match the expected hash -- rebuild the zip per
+    #   orthophyl_viral_env.yml if this check ever fails after an
+    #   intentional VIGOR4/log4j refresh, and update vigor4_sha256 below to
+    #   match. Mirrors Singularity.OP.v3.3.recipe's identical block -- keep
+    #   both in sync.
+    staged_vigor4_zip=/opt/vigor4_release.zip.staged
+    vigor4_sha256="ff328e6cd8638285f6b6fa437a102e60dcd2318e40848cc723ed2655ecfddaee"
+    if [ ! -s "$staged_vigor4_zip" ]; then
+        echo "FATAL: VIGOR4 release zip not found at $staged_vigor4_zip" >&2
+        echo "  -- the %files section's build-arg vigor4_zip_path was likely not set. Build with:" >&2
+        echo "  singularity build --build-arg vigor4_zip_path=/path/to/vigor-4.1.20250430-140116-6ccb36e-log4j2.25.1.zip ..." >&2
+        exit 1
+    fi
+    if ! echo "${vigor4_sha256}  ${staged_vigor4_zip}" | sha256sum -c - >/dev/null 2>&1; then
+        echo "FATAL: staged VIGOR4 zip sha256 does not match expected $vigor4_sha256" >&2
+        echo "  -- rebuild it per orthophyl_viral_env.yml, or check vigor4_zip_path points at the right file." >&2
+        exit 1
+    fi
+    mkdir -p /tmp/vigor4_unpack
+    unzip -q "$staged_vigor4_zip" -d /tmp/vigor4_unpack
+    release_dir=$(find /tmp/vigor4_unpack -maxdepth 1 -type d -name "vigor-*" | head -1)
+    if [ -z "$release_dir" ]; then
+        echo "FATAL: unzipped VIGOR4 release but found no vigor-*/ directory inside." >&2
+        exit 1
+    fi
+    mkdir -p /opt/conda/envs/viral_annot/opt/vigor4
+    cp -r "$release_dir"/* /opt/conda/envs/viral_annot/opt/vigor4/
+    ln -s /opt/conda/envs/viral_annot/opt/vigor4/bin/vigor4 /opt/conda/envs/viral_annot/bin/vigor4
+    chmod --recursive a+rw /opt/conda/envs/viral_annot/opt/vigor4
+    rm -rf /tmp/vigor4_unpack "$staged_vigor4_zip"
+    # VADR models (--vadr-models) and VIGOR_DB reference proteins
+    #   (--vigor-db-dir) are deliberately NOT baked into the image here --
+    #   both are supplied at runtime via bind-mounted host paths pointed at
+    #   by those flags (viral_annotate.py's build_vigor_config() generates a
+    #   correct VIGOR4 config from --vigor-db-dir on every run, so no default
+    #   in-image DB location is needed). The full recipe already does the
+    #   same for these two -- this skinny recipe differs only in ALSO not
+    #   baking in CheckM2's DB / CheckM1's data (see the gather_genomes %post
+    #   block above).
+
+%post
+    # TensorFlow's libtensorflow_cc.so.2 (pulled in by checkm2 -> keras) ships
+    #   with an executable-stack ELF flag that some kernels refuse to mmap:
+    #   "cannot enable executable stack as shared object requires: Invalid
+    #   argument". This breaks `import checkm2` itself, before it ever looks
+    #   for a database. Clear the flag on every .so under the env's
+    #   tensorflow package -- a no-op if the flag isn't set.
+    find /opt/conda/envs/gather_genomes/lib/python3.12/site-packages/tensorflow \
+        -name "*.so*" -exec patchelf --clear-execstack {} \;
+
+%post
+    # edirect's `nquire` hardcodes `mktemp /tmp/NQUIRE_*.XXXX`, ignoring TMPDIR.
+    #   Under Singularity the host /tmp is often read-only, so esearch fails with
+    #   "mktemp: ... Read-only file system" then "curl: option -D: blank argument".
+    #   Patch nquire to write scratch to $TMPDIR, falling back to $PWD (NOT /tmp):
+    #   the image /tmp is read-only at runtime, but gather_filter_asms.sh always
+    #   runs esearch with its CWD set to the (writable) output dir $wd, so $PWD is
+    #   a guaranteed-writable fallback even if TMPDIR does not propagate.
+    nquire_bin=/opt/conda/envs/gather_genomes/bin/nquire
+    sed -i 's#mktemp /tmp/NQUIRE_#mktemp "${TMPDIR:-$PWD}"/NQUIRE_#g' "$nquire_bin"
+    grep -qF 'mktemp "${TMPDIR:-$PWD}"/NQUIRE_' "$nquire_bin" \
+        && echo "patched nquire to avoid read-only /tmp" \
+        || echo "WARNING: nquire /tmp patch did not match -- check nquire version"
+
+%post
+    # make path to gits (duh)
+    Path_to_gits=/opt/gits
+    echo "Path_to_gits=/opt/gits" >> $SINGULARITY_ENVIRONMENT
+    export PATH="/opt/conda/bin/:/opt/gits/OrthoPhyl/:/opt/miniconda3/bin/:$PATH"
+    mkdir $Path_to_gits
+    cd $Path_to_gits/
+
+    # get ASTRAL
+    git clone https://github.com/smirarab/ASTRAL.git
+    cd ASTRAL
+    unzip Astral.5.7.8.zip
+
+    # get catfasta2phyml
+    cd $Path_to_gits/
+    git clone https://github.com/nylander/catfasta2phyml.git
+
+    # get Alignemnt assessment and convert to python3
+    git clone https://github.com/dportik/Alignment_Assessment.git
+    cd Alignment_Assessment/
+    # convert script to python3
+    #/opt/conda/bin/2to3 -w Alignment_Assessment_v2.py
+
+
+    # finally get OrthoPhyl
+    cd $Path_to_gits
+    git clone -b main https://github.com/eamiddlebrook/OrthoPhyl.git
+    cd OrthoPhyl
+    chmod a+rw OrthoPhyl.sh
+    chmod a+rwx orthophyl_pipeline_wrapper.py
+    chmod a+rwx /opt/gits/OrthoPhyl/assembly_router/*
+    chmod a+rwx /opt/gits/OrthoPhyl/utils/*
+
+
+    # do some final cleanup
+    apt-get clean
+    chmod --recursive a+rw $Path_to_gits
+
+%environment
+    export PATH="/opt/conda/bin/:/opt/conda/envs/gather_genomes/bin:/opt/gits/OrthoPhyl/:/opt/gits/OrthoPhyl/utils:/opt/gits/OrthoPhyl/assembly_router:/opt/miniconda3/bin/:$PATH"
+    export Path_to_gits="/opt/gits"
+    export OrthoPhyl="bash /opt/gits/OrthoPhyl/OrthoPhyl.sh"
+    export orthophyl_pipeline_wrapper="python /opt/gits/OrthoPhyl/orthophyl_pipeline_wrapper.py"
+    export assembly_router="python /opt/gits/OrthoPhyl/assembly_router/assembly_router.py"
+    # SKINNY BUILD: neither QC reference database is baked in. These paths
+    #   are empty mount points unless utils/download_qc_databases.sh's output
+    #   directory is bind-mounted at /opt/qc_databases (see %help). CheckM2DB
+    #   must point at the .dmnd file itself; CHECKM_DATA_PATH is read by
+    #   CheckM1 directly (see checkm/checkmData.py) -- no build-time
+    #   `checkm data setRoot` is possible here since the full database isn't
+    #   present at build time, and the image is read-only at runtime anyway.
+    export CHECKM2DB="/opt/qc_databases/CheckM2_database/uniref100.KO.1.dmnd"
+    export CHECKM_DATA_PATH="/opt/qc_databases/checkm_data_2015_01_16"
+    export ASTRAL_cmd="$Path_to_gits/ASTRAL/Astral/astral.5.7.8.jar"
+    export catfasta2phyml_cmd="$Path_to_gits/catfasta2phyml/catfasta2phyml.pl"
+    export Alignment_Assessment="$Path_to_gits/Alignment_Assessment/Alignment_Assessment_v2.py"
+    # --annotator viral's tools (v-annotate.pl, vigor4, diamond) live in the
+    #   separate viral_annot env built above and are deliberately NOT added to
+    #   PATH (see that %post block's comment) -- control_file.paths' host
+    #   equivalent uses "conda run -n viral_annot"; this container uses
+    #   micromamba instead. control_file.paths itself is NOT sourced in a
+    #   container (guarded by $SINGULARITY_CONTAINER), so this export is the
+    #   in-container source of truth for viral_env_run.
+    export viral_env_run="micromamba run -n viral_annot"
+    #stupid stuff for perl
+    export LC_ALL=C.UTF-8 # Sets locale to UTF-8
+    export LANG=C.UTF-8 # Sets locale to UTF-8
+
+
+%runscript
+    # Drop into an interactive shell by default. All OrthoPhyl entrypoints
+    # (OrthoPhyl.sh, ReLeaf.sh, orthophyl_pipeline_wrapper.py) are on PATH,
+    # so the container is used as an environment rather than a single command.
+    echo "Container was created $NOW"
+    echo "OrthoPhyl SKINNY container -- entrypoints on PATH: OrthoPhyl.sh, ReLeaf.sh, orthophyl_pipeline_wrapper.py"
+    echo "QC reference databases are NOT baked in -- see 'singularity run-help' / %help before running genome QC."
+    echo "Starting interactive shell. Run 'singularity run OP.sif -h' style commands from inside, or exec directly (see %help)."
+    exec /bin/bash
+
+%help
+    This is the SKINNY variant of the OrthoPhyl container: identical to
+    Singularity.OP.v3.3.recipe except it does NOT bake in CheckM2's DIAMOND
+    database (~2.9 GB) or CheckM 1.4.0's reference-data tarball (~1.8 GB) --
+    together the bulk of the full image's size. Both QC engines' TOOLS are
+    still installed; only their reference DATA is left for you to fetch once
+    into a directory of your choosing and bind-mount at runtime.
+
+    -- One-time setup: download the QC reference databases --
+    Run this ONCE, against any writable host directory (bind-mounted in, as
+    below) or a bare host with the gather_genomes conda env active:
+
+        apptainer exec --bind /host/qc_dbs:/host/qc_dbs OrthoPhyl.v3.3.skinny.sif \
+            bash /opt/gits/OrthoPhyl/utils/download_qc_databases.sh /host/qc_dbs
+
+    -- Every later run: bind-mount the downloaded databases --
+    No extra --env flags needed -- CHECKM2DB/CHECKM_DATA_PATH already point
+    at /opt/qc_databases inside the image:
+
+        apptainer exec \
+            --bind /host/qc_dbs:/opt/qc_databases \
+            --bind /path/to/genomes:/path/to/genomes \
+            OrthoPhyl.v3.3.skinny.sif \
+            bash /opt/gits/OrthoPhyl/OrthoPhyl.sh -g /path/to/genomes -s /path/to/output/ -t 10
+
+    Omitting that bind mount leaves /opt/qc_databases empty inside the image,
+    and genome QC (on by default for --genome-dir builds; always-on for
+    NCBI-download builds) will fail with a missing-database error from
+    checkm2/checkm until you add it.
+
+    -- Python wrapper (recommended top-level entrypoint) --
+    The orchestrator routes each assembly to ReLeaf (existing DB) or OrthoPhyl
+    (novel taxon), managing databases and checkpoint/resume:
+
+        apptainer exec \
+            --bind /host/qc_dbs:/opt/qc_databases \
+            OrthoPhyl.v3.3.skinny.sif \
+            python /opt/gits/OrthoPhyl/orthophyl_pipeline_wrapper.py \
+                --input assemblies.tsv \
+                --database-dir databases/ \
+                --output-dir results/ \
+                --threads 32
+
+    -- Core OrthoPhyl pipeline --
+    Run directly on a directory of genome FASTAs:
+
+        apptainer exec \
+            --bind /host/qc_dbs:/opt/qc_databases \
+            OrthoPhyl.v3.3.skinny.sif \
+            bash /opt/gits/OrthoPhyl/OrthoPhyl.sh -g path/to/assemblies/ -s path/to/output/ -t 10
+
+    Built-in test dataset (TESTER/TESTER_fasttest do not need genome QC, so
+    this works even without the QC database bind mount):
+
+        apptainer exec OrthoPhyl.v3.3.skinny.sif \
+            bash /opt/gits/OrthoPhyl/OrthoPhyl.sh -T TESTER_fasttest -s ./test_sing_fasttest -t 10
+
+    Help for the core pipeline:
+
+        apptainer exec OrthoPhyl.v3.3.skinny.sif bash /opt/gits/OrthoPhyl/OrthoPhyl.sh -h
+
+    -- Viral genome annotation (--annotator viral) --
+    VADR (classification) and VIGOR4 (fallback) ship in this image, but VADR
+    model libraries and the VIGOR_DB reference proteins do not -- bind-mount
+    them from the host and point the flags at the mounted paths (same as the
+    full image):
+
+        apptainer exec --bind /host/vadr_models:/vadr_models,/host/VIGOR_DB:/vigor_db \
+            OrthoPhyl.v3.3.skinny.sif \
+            bash /opt/gits/OrthoPhyl/OrthoPhyl.sh -g path/to/viral_assemblies/ -s path/to/output/ \
+                --annotator viral --vadr-models /vadr_models --vigor-db-dir /vigor_db -t 10
+
+    -- Interactive session --
+    To explore or run commands by hand (singularity exec/run are drop-in
+    replacements for apptainer exec/run):
+
+        apptainer run --bind /host/qc_dbs:/opt/qc_databases OrthoPhyl.v3.3.skinny.sif
