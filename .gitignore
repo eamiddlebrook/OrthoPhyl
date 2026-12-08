@@ -1,6 +1,10 @@
 # claude
 .claude/*
 
+# Build artifacts staged locally for --build-arg (e.g. VIGOR4 zip) -- not
+# published as GitHub release assets, so keep them out of git but on disk
+assets/*
+
 # Test tooling
 .venv-test/
 .pytest_cache/
