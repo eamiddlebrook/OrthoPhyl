@@ -163,6 +163,7 @@ class TestGeoConstruction:
         assert w.geo_tsv is None
         assert w.geo_top_k == 100
         assert w.geo_format == "png"
+        assert w.geo_scatter_max_pairs == 200000
 
 
 # --------------------------------------------------------------------------- #
@@ -242,16 +243,16 @@ class TestGenerateGeoFigures:
     def test_builds_expected_command_and_env(self, geo_wrapper, tmp_path, monkeypatch, wrapper_module):
         geo_tsv = tmp_path / "locs.tsv"
         geo_tsv.write_text("g1\tUSA\n")
-        w = geo_wrapper(geo_tsv=geo_tsv, geo_top_k=42, geo_format="svg")
+        w = geo_wrapper(geo_tsv=geo_tsv, geo_top_k=42, geo_format="svg",
+                       geo_scatter_max_pairs=777)
 
-        captured = {}
+        calls = []
 
         class FakeCompleted:
             returncode = 0
 
         def fake_run(cmd, stdout=None, stderr=None, text=None, env=None):
-            captured["cmd"] = cmd
-            captured["env"] = env
+            calls.append({"cmd": cmd, "env": env})
             if stdout is not None:
                 stdout.write("ok\n")
             return FakeCompleted()
@@ -265,18 +266,33 @@ class TestGenerateGeoFigures:
 
         w._generate_geo_figures(tree_file, "MyLabel", metadata_file=metadata_file)
 
-        cmd = captured["cmd"]
-        assert cmd[0] == wrapper_module.sys.executable
-        assert cmd[1] == str(w.geo_figures_script)
-        assert "--tree" in cmd and str(tree_file) in cmd
-        assert "--out-dir" in cmd and str(w.results_dir / "figures") in cmd
-        assert "--label" in cmd and "MyLabel" in cmd
-        assert "--format" in cmd and "svg" in cmd
-        assert "--top-k" in cmd and "42" in cmd
-        assert "--metadata" in cmd and str(metadata_file) in cmd
-        assert "--geo-tsv" in cmd and str(geo_tsv) in cmd
+        # Two independent subprocess calls: annotate_tree_by_country.py
+        # (tree+map), then geo_patristic_scatter.py (scatter+density).
+        assert len(calls) == 2
+        tree_map_cmd, scatter_cmd = calls[0]["cmd"], calls[1]["cmd"]
 
-        assert captured["env"]["QT_QPA_PLATFORM"] == "offscreen"
+        assert tree_map_cmd[0] == wrapper_module.sys.executable
+        assert tree_map_cmd[1] == str(w.geo_figures_script)
+        assert "--tree" in tree_map_cmd and str(tree_file) in tree_map_cmd
+        assert "--out-dir" in tree_map_cmd and str(w.results_dir / "figures") in tree_map_cmd
+        assert "--label" in tree_map_cmd and "MyLabel" in tree_map_cmd
+        assert "--format" in tree_map_cmd and "svg" in tree_map_cmd
+        assert "--top-k" in tree_map_cmd and "42" in tree_map_cmd
+        assert "--metadata" in tree_map_cmd and str(metadata_file) in tree_map_cmd
+        assert "--geo-tsv" in tree_map_cmd and str(geo_tsv) in tree_map_cmd
+        assert calls[0]["env"]["QT_QPA_PLATFORM"] == "offscreen"
+
+        assert scatter_cmd[0] == wrapper_module.sys.executable
+        assert scatter_cmd[1] == str(w.geo_scatter_script)
+        assert "--tree" in scatter_cmd and str(tree_file) in scatter_cmd
+        assert "--out-dir" in scatter_cmd and str(w.results_dir / "figures") in scatter_cmd
+        assert "--label" in scatter_cmd and "MyLabel" in scatter_cmd
+        assert "--format" in scatter_cmd and "svg" in scatter_cmd
+        assert "--max-pairs" in scatter_cmd and "777" in scatter_cmd
+        assert "--metadata" in scatter_cmd and str(metadata_file) in scatter_cmd
+        assert "--geo-tsv" in scatter_cmd and str(geo_tsv) in scatter_cmd
+        assert calls[1]["env"]["QT_QPA_PLATFORM"] == "offscreen"
+
         assert (w.results_dir / "figures").is_dir()
 
     def test_omits_metadata_flag_when_none_but_geo_tsv_present(
@@ -651,38 +667,39 @@ class TestCollectGeoQueryIds:
 
 class TestGenerateGeoFiguresHighlight:
     def _capture(self, monkeypatch, wrapper_module):
-        captured = {}
+        calls = []
 
         class FakeCompleted:
             returncode = 0
 
         def fake_run(cmd, stdout=None, stderr=None, text=None, env=None):
-            captured["cmd"] = cmd
+            calls.append(cmd)
             if stdout is not None:
                 stdout.write("ok\n")
             return FakeCompleted()
 
         monkeypatch.setattr(wrapper_module.subprocess, "run", fake_run)
-        return captured
+        return calls
 
     def test_no_highlight_omits_flag(self, geo_wrapper, tmp_path, monkeypatch, wrapper_module):
         geo_tsv = tmp_path / "locs.tsv"
         geo_tsv.write_text("g1\tUSA\n")
         w = geo_wrapper(geo_tsv=geo_tsv)
-        captured = self._capture(monkeypatch, wrapper_module)
+        calls = self._capture(monkeypatch, wrapper_module)
 
         w._generate_geo_figures(tmp_path / "t.nwk", "label", metadata_file=None)
-        assert "--highlight" not in captured["cmd"]
-        assert "--query-top-k" not in captured["cmd"]
+        tree_map_cmd = calls[0]
+        assert "--highlight" not in tree_map_cmd
+        assert "--query-top-k" not in tree_map_cmd
 
     def test_geo_highlight_flag_passed(self, geo_wrapper, tmp_path, monkeypatch, wrapper_module):
         geo_tsv = tmp_path / "locs.tsv"
         geo_tsv.write_text("g1\tUSA\n")
         w = geo_wrapper(geo_tsv=geo_tsv, geo_highlight="g1,g2", geo_query_top_k=7)
-        captured = self._capture(monkeypatch, wrapper_module)
+        calls = self._capture(monkeypatch, wrapper_module)
 
         w._generate_geo_figures(tmp_path / "t.nwk", "label", metadata_file=None)
-        cmd = captured["cmd"]
+        cmd = calls[0]
         assert "--highlight" in cmd
         assert "--query-top-k" in cmd and "7" in cmd
 
@@ -695,10 +712,10 @@ class TestGenerateGeoFiguresHighlight:
         geo_tsv.write_text("g1\tUSA\n")
         w = geo_wrapper(geo_tsv=geo_tsv)
         w._geo_query_ids = {"Q1", "Q2"}
-        captured = self._capture(monkeypatch, wrapper_module)
+        calls = self._capture(monkeypatch, wrapper_module)
 
         w._generate_geo_figures(tmp_path / "t.nwk", "label", metadata_file=None)
-        cmd = captured["cmd"]
+        cmd = calls[0]
         assert "--highlight" in cmd
         highlight_file = cmd[cmd.index("--highlight") + 1]
         ids = set(open(highlight_file).read().split())
@@ -710,9 +727,10 @@ class TestGenerateGeoFiguresHighlight:
         geo_tsv.write_text("g1\tUSA\n")
         w = geo_wrapper(geo_tsv=geo_tsv, geo_highlight="g9")
         w._geo_query_ids = {"Q1"}
-        captured = self._capture(monkeypatch, wrapper_module)
+        calls = self._capture(monkeypatch, wrapper_module)
 
         w._generate_geo_figures(tmp_path / "t.nwk", "label", metadata_file=None)
-        highlight_file = captured["cmd"][captured["cmd"].index("--highlight") + 1]
+        cmd = calls[0]
+        highlight_file = cmd[cmd.index("--highlight") + 1]
         ids = set(open(highlight_file).read().split())
         assert ids == {"Q1", "g9"}

@@ -668,6 +668,16 @@ distance (closer pairs drawn darker). Outputs land under
 is non-fatal (a failure logs a warning and the run still succeeds); a
 missing `matplotlib` is checked fatally at startup, before any compute.
 
+A companion figure, `<label>_geo_patristic_scatter.<fmt>`, plots every
+genome pair's geographic distance (great-circle km between country
+centroids) against its patristic (tree) distance — a scatter panel with
+alpha-blended points next to a hexbin density panel, so a cloud of
+overlapping pairs still reads as a shaded region. The underlying
+(possibly subsampled) pairs are written to `<label>_geo_patristic_pairs.tsv`
+(`patristic_distance`, `geo_distance_km`). Trees with more pairs than
+`--geo-scatter-max-pairs` are uniformly, reproducibly subsampled rather than
+plotted in full.
+
 **Query highlighting.** In batch mode (`--input`), every assembly that was
 routed this run (whether placed via ReLeaf, built as a new OrthoPhyl taxon,
 or triggering a subclade build) is highlighted on the figures automatically
@@ -704,6 +714,7 @@ point to place them.
 | `--geo-format` | Output image format (`png`/`svg`/`pdf`). | `png` |
 | `--geo-highlight` | Extra genomes to highlight, as a comma-separated ID list or a path to a file with one ID per line (same list-or-file convention as `--must-keep`). Merged with the routed queries in batch mode; this is the only way to get highlighting in `--taxon`/`--genome-dir` modes, which have no routed queries. Implies `--geo`. | - |
 | `--geo-query-top-k` | Number of nearest-neighbor lines to draw per highlighted genome on the query map. `0` disables the query map and its TSVs. Implies `--geo` if non-default. | 25 |
+| `--geo-scatter-max-pairs` | Cap on genome pairs plotted/exported in the geo-vs-patristic-distance scatter/density figure. Above this, the full all-pairs set is randomly (reproducibly) subsampled. Implies `--geo` if non-default. | 200000 |
 
 On the NCBI-download path, country data comes for free from each downloaded
 assembly's `geo_loc_name` metadata; `--genome-dir` mode has no such metadata,
