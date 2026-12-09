@@ -200,10 +200,12 @@ export CHECKM2DB=/path/to/CheckM2_database/uniref100.KO.1.dmnd
 
 To also use `--qc-tool checkm1` (the wrapper's default QC engine — no DIAMOND
 step, so it avoids the OOM failure mode described in [Issue 3](#3-out-of-memory-during-genome-qc)
-below), add CheckM 1.4.0 + gPlace to the same env. `gtdb-gplace` is already a
-dependency of `checkm-genome>=1.4.0`, so it doesn't need to be listed
-separately; it does need Python 3.12+, which matters differently depending on
-whether you're upgrading an existing env or creating a fresh one:
+below), add CheckM 1.4.0 + gPlace + `mash` to the same env. `gtdb-gplace` is
+already a dependency of `checkm-genome>=1.4.0`, so it doesn't need to be
+listed separately; `mash` is what powers `--checkm-marker-set reps`/`auto`
+(see below) and needs listing explicitly. CheckM 1.4.0 also needs Python
+3.12+, which matters differently depending on whether you're upgrading an
+existing env or creating a fresh one:
 
 ```bash
 # Upgrading an EXISTING gather_genomes env: use classic `conda install`, not
@@ -213,18 +215,36 @@ whether you're upgrading an existing env or creating a fresh one:
 # it fine (just slower). Add the python bump explicitly so it's resolved
 # together with everything else, not left implicit:
 conda install -n gather_genomes -c bioconda -c conda-forge \
-    "checkm-genome=1.4.0" "python=3.12"
+    "checkm-genome=1.4.0" "python=3.12" mash
 
 # Creating a FRESH gather_genomes env instead: mamba works fine here -- there's
 # no pre-existing python pin for the solver to fight with:
 mamba create -n gather_genomes -c bioconda -c conda-forge \
-    "checkm-genome=1.4.0" "python=3.12" bbmap entrez-direct ncbi-datasets-cli
+    "checkm-genome=1.4.0" "python=3.12" mash bbmap entrez-direct ncbi-datasets-cli
 
 # Recommended either way: pin a current openjdk explicitly for security
 # patches, rather than relying on whatever transitive version satisfies
 # checkm-genome's Java dependency (can be an old patch release):
 mamba install -n gather_genomes -c conda-forge "openjdk=25"
 ```
+
+**CheckM1 marker-set selection (`--checkm-marker-set`).** `checkm lineage_wf`'s
+memory-hungry step is placing *every* genome in CheckM's reference tree
+(gPlace) -- but that placement only ever feeds one decision, which marker
+set to score the genome against, and genomes from the same taxon almost
+always land on the same set. `--checkm-marker-set auto` (the default)
+exploits this: it places a handful of MASH-diverse representatives instead
+of every genome, and if they all agree on one marker set, applies it to
+everyone (rescuing any genome that scores suspiciously low under the
+borrowed set by re-placing it for real). If the representatives *disagree* —
+the deep/heterogeneous-clade case, e.g. a class like Alphaproteobacteria
+containing distinct lineages such as Rickettsiales — `auto` falls back to
+placing every genome, exactly like today's behavior, rather than risk
+assigning the wrong set. `--checkm-marker-set reps` always takes the
+representative-based path (no disagreement fallback); `lineage` is today's
+behavior verbatim; `taxon` instead runs CheckM's coarser named-taxon
+`taxonomy_wf`, explicit opt-in only. None of this applies under
+`--qc-tool checkm2`, which has no marker-set-selection concept.
 
 No manual reference-data step is needed: `checkm-genome`'s own post-link hook
 downloads its ~1.8 GB reference data tarball from Zenodo and runs `checkm data
@@ -452,6 +472,9 @@ python orthophyl_pipeline_wrapper.py --taxon Methylorubrum \
 | `--skip-qc` | Skip genome QC (CheckM1/CheckM2) on `--genome-dir` genomes | False |
 | `--qc-tool` | `checkm1` (no DIAMOND, slower, restores a real `duplication_ratio`), `checkm2` (DIAMOND-based, faster, hardcodes `duplication_ratio`=0.00), or `auto` (picks `checkm1` if a `checkm` binary is on PATH, else `checkm2`) | `auto` |
 | `--gplace-max-memory` | Soft RAM hint for `checkm1`'s gPlace step (e.g. `3G`) -- empirically not a hard cap (~2.9x overshoot observed); batching is what actually bounds memory. Rejected together with `--qc-tool checkm2` | auto-sized |
+| `--checkm-marker-set` | `checkm1`-only: how each genome's marker set is chosen -- `auto` (places a few MASH reps instead of every genome; falls back to `lineage` if the reps disagree, e.g. across a deep/heterogeneous clade), `reps` (always places only reps, rescuing any genome that scores low under its borrowed set), `lineage` (today's behavior -- real `lineage_wf`, i.e. gPlace, on every genome), or `taxon` (named-taxon `taxonomy_wf`, coarser, explicit opt-in). Rejected together with `--qc-tool checkm2` / `--use-bbmap` | `auto` |
+| `--checkm-reps` | `reps`/`auto` marker-set modes only: how many diverse MASH representatives to place with real `lineage_wf` | `10` |
+| `--checkm-taxon-min-genomes` | `taxon` marker-set mode only: minimum genome count a named CheckM `taxon_list` entry must have to qualify; falls back to `auto` if none qualify | `20` |
 
 ### Taxon mode (`--taxon`)
 
@@ -582,6 +605,13 @@ python orthophyl_pipeline_wrapper.py \
 # --gplace-max-memory lowers CheckM1's soft RAM hint, but it is NOT an
 # enforced cap (~2.9x overshoot observed empirically). Memory is actually
 # bounded by batching, not this flag.
+
+# Option A.1: --checkm-marker-set auto (CheckM1's own default) goes further --
+# it places only a handful of MASH-diverse representatives instead of every
+# genome, which is what actually drives gPlace's memory use, and applies
+# their marker set to everyone else (falling back to placing every genome
+# if the representatives disagree, e.g. for a deep/heterogeneous clade).
+# No flag needed to opt in; --checkm-marker-set lineage opts back out.
 
 # Option B: stay on CheckM2 but reduce its RAM use, or skip QC entirely
 python orthophyl_pipeline_wrapper.py \

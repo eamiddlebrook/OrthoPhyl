@@ -126,7 +126,14 @@ class NCBITaxonomy:
         self.nodes = {}  # taxid -> {'parent': parent_taxid, 'rank': rank}
         self.names = {}  # taxid -> scientific_name
         self.name_to_taxid = {}  # scientific_name -> taxid
-        
+        # taxid -> [synonym/equivalent-name strings]. Kept separate from
+        # names/name_to_taxid (scientific-name-only) so resolve_taxon's
+        # existing lookup behavior is untouched -- this is purely additive,
+        # consumed by orthophyl_pipeline_wrapper.py's _checkm_taxon_candidates
+        # to offer CheckM's own (often outdated, e.g. 2015-era "Firmicutes"
+        # for current "Bacillota") taxon names as --checkm-taxon candidates.
+        self.synonyms = {}
+
         self._load_nodes()
         self._load_names()
     
@@ -173,8 +180,18 @@ class NCBITaxonomy:
                 if name_class == 'scientific name':
                     self.names[taxid] = name
                     self.name_to_taxid[name.lower()] = taxid
-        
+                elif name_class in ('synonym', 'equivalent name'):
+                    self.synonyms.setdefault(taxid, []).append(name)
+
         logger.info(f"  ✓ Loaded {len(self.names):,} scientific names")
+
+    def get_synonyms(self, taxid: str) -> List[str]:
+        """Return any synonym/equivalent-name strings recorded for a TaxID.
+
+        Empty list if none (the common case -- most taxa have only a
+        scientific name). Order matches names.dmp's own ordering.
+        """
+        return self.synonyms.get(str(taxid), [])
     
     def resolve_taxon(self, taxon: str) -> Optional[str]:
         """Resolve taxon name or ID to TaxID."""

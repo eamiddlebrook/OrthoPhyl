@@ -227,10 +227,17 @@ class TestCreateModeSubsamples:
                           max_tree_genomes=5, subsample_size=4)
 
         # Stub the gatherer import path used inside _run_taxon_create_mode.
+        class FakeNCBITaxonomy:
+            def get_taxid_chain(self, taxid): return [taxid]
+            def get_rank(self, taxid): return 'genus'
+            def get_name(self, taxid): return 'Andreesenella'
+            def get_synonyms(self, taxid): return []
+
         class FakeGatherer:
             taxid = "123"
             taxon_rank = "genus"
             is_viral = False
+            taxonomy = FakeNCBITaxonomy()
             def __init__(self, **k): pass
             def get_taxonomy_string(self): return "d__Bacteria;g__Andreesenella"
         import types
@@ -259,7 +266,7 @@ class TestCreateModeSubsamples:
                             lambda *a, **k: pytest.fail("create mode must subsample, not partition"))
 
         # Single-tree QC + build + DB path.
-        def fake_qc(subclade_dir, raw, taxon_label, query_assemblies=None):
+        def fake_qc(subclade_dir, raw, taxon_label, query_assemblies=None, **_kwargs):
             gtk = subclade_dir / "genomes_to_keep"
             gtk.mkdir(parents=True, exist_ok=True)
             for i in range(4):

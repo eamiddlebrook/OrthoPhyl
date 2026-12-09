@@ -162,6 +162,15 @@ python orthophyl_pipeline_wrapper.py \
 # NOT an enforced cap -- empirically ~2.9x overshoot observed. Memory is
 # actually bounded by batching (CHECKM1_BATCH_SIZE env var), not this flag.
 
+# Option A.1: CheckM1's own default, --checkm-marker-set auto, goes further --
+# it places only a handful of MASH-diverse representative genomes (the actual
+# memory driver) instead of every genome, and copies their marker set onto the
+# rest. It falls back to placing everyone (like Option A above) if the
+# representatives disagree on a marker set, e.g. for a deep/heterogeneous
+# clade -- no data is silently mis-scored. No flag needed to opt in;
+# --checkm-marker-set lineage opts back out. See CLAUDE.md's "Genome QC
+# engine" note for the reps/auto/taxon mode details.
+
 # Option B: Use low RAM mode (passes CheckM2 --lowmem, halving DIAMOND RAM --
 # CheckM2 only, no effect under --qc-tool checkm1)
 python orthophyl_pipeline_wrapper.py \

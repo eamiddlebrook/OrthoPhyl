@@ -370,7 +370,7 @@ class TestRunLocalGenomesMode:
         monkeypatch.setattr(w, "_resolve_local_taxonomy",
                              lambda: ("g__" + w.clade_name, False))
 
-        def fake_qc(subclade_dir, raw, taxon_label, query_assemblies=None):
+        def fake_qc(subclade_dir, raw, taxon_label, query_assemblies=None, **_kwargs):
             gtk = subclade_dir / "genomes_to_keep"
             gtk.mkdir(parents=True, exist_ok=True)
             for i in range(n_kept):
@@ -460,7 +460,7 @@ class TestRunLocalGenomesMode:
         monkeypatch.setattr(w, "_resolve_local_taxonomy",
                              lambda: ("g__" + w.clade_name, False))
 
-        def fake_qc(subclade_dir, raw, taxon_label, query_assemblies=None):
+        def fake_qc(subclade_dir, raw, taxon_label, query_assemblies=None, **_kwargs):
             gtk = subclade_dir / "genomes_to_keep"
             gtk.mkdir(parents=True, exist_ok=True)
             (gtk / "k0.fna").write_text(">c\nAC\n")  # only 1 survives QC
@@ -533,7 +533,7 @@ class TestRunLocalGenomesMode:
 
         qc_calls = []
 
-        def fake_qc(subclade_dir, raw, taxon_label, query_assemblies=None):
+        def fake_qc(subclade_dir, raw, taxon_label, query_assemblies=None, **_kwargs):
             qc_calls.append(subclade_dir)
             gtk = subclade_dir / "genomes_to_keep"
             gtk.mkdir(parents=True, exist_ok=True)
@@ -677,7 +677,7 @@ class TestLocalGenomesMegatree:
                              lambda **k: pytest.fail(
                                  "under ceiling must not megatree"))
 
-        def fake_qc(subclade_dir, raw, taxon_label, query_assemblies=None):
+        def fake_qc(subclade_dir, raw, taxon_label, query_assemblies=None, **_kwargs):
             gtk = subclade_dir / "genomes_to_keep"
             gtk.mkdir(parents=True, exist_ok=True)
             for i in range(4):

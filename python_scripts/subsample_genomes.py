@@ -155,12 +155,19 @@ def _mash_dist_row(query_path, combined_msh):
     """
     Run `mash dist <query_path> <combined_msh>` and return {member_name: dist}.
 
-    mash dist output lines: <ref> <query> <dist> <p-value> <shared-hashes>, one
-    per sketched reference in combined_msh. We map each ref path back to its
-    basename so keys align with `names`.
+    query_path is a raw (unsketched) FASTA, so mash sketches it on the fly --
+    we MUST pass -k/-s matching the pre-built combined_msh (MASH_K/MASH_S), or
+    mash silently skips the whole comparison with just a stderr warning ("kmer
+    size does not match"), yielding an empty row.
+
+    mash dist output lines are [reference-ID, query-ID, dist, p-value,
+    shared-hashes]. Per mash's own CLI order (`mash dist <reference> <query>`),
+    query_path is the "reference" (column 0, fixed/repeated every line) and
+    combined_msh's members are the "query" (column 1, varies per line) -- so
+    the per-member distance we want is keyed off column 1, not column 0.
     """
     proc = subprocess.run(
-        ["mash", "dist", str(query_path), str(combined_msh)],
+        ["mash", "dist", "-k", MASH_K, "-s", MASH_S, str(query_path), str(combined_msh)],
         check=True, capture_output=True, text=True,
     )
     row = {}
@@ -168,7 +175,7 @@ def _mash_dist_row(query_path, combined_msh):
         parts = line.split()
         if len(parts) < 3:
             continue
-        ref = os.path.basename(parts[0])
+        ref = os.path.basename(parts[1])
         try:
             dist = float(parts[2])
         except ValueError:

@@ -118,10 +118,17 @@ class TestCreateModeMegatreeDispatch:
     def _stub_gatherer(self, monkeypatch):
         import sys
         import types
+        class FakeNCBITaxonomy:
+            def get_taxid_chain(self, taxid): return [taxid]
+            def get_rank(self, taxid): return 'genus'
+            def get_name(self, taxid): return 'Andreesenella'
+            def get_synonyms(self, taxid): return []
+
         class FakeGatherer:
             taxid = "123"
             taxon_rank = "genus"
             is_viral = False
+            taxonomy = FakeNCBITaxonomy()
             def __init__(self, **k): pass
             def get_taxonomy_string(self): return "d__Bacteria;g__Andreesenella"
         fake_mod = types.ModuleType("taxon_assembly_gatherer")
@@ -353,7 +360,7 @@ class TestMegatreeLazyAllDeferred:
         monkeypatch.setattr(w, "_partition_genomes", fake_partition)
 
         def fake_register(taxon_name, entry, raw_dir, taxonomy, backbone_dir,
-                          taxonomy_source='ncbi', qc_applied=True):
+                          taxonomy_source='ncbi', qc_applied=True, **_kwargs):
             rec["register"].append({"taxon_name": taxon_name, "entry": entry,
                                     "taxonomy_source": taxonomy_source,
                                     "qc_applied": qc_applied})
@@ -499,7 +506,7 @@ class TestMegatreeHmmReuse:
                     "query_assignments": assignments}
         monkeypatch.setattr(w, "_partition_genomes", fake_partition)
 
-        def fake_qc(subclade_dir, raw_members, taxon_label, query_assemblies=None):
+        def fake_qc(subclade_dir, raw_members, taxon_label, query_assemblies=None, **_kwargs):
             rec["qc"].append(taxon_label)
             gtk = subclade_dir / "genomes_to_keep"
             gtk.mkdir(parents=True, exist_ok=True)

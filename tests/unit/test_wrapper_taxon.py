@@ -60,6 +60,24 @@ def fake_gatherer_class(monkeypatch):
     import sys
     instances = []
     
+    class FakeNCBITaxonomy:
+        """Minimal stand-in for the real NCBITaxonomy -- just enough for
+        PipelineWrapper._checkm_taxon_candidates(taxid=..., taxonomy_db=...)
+        to walk a chain without erroring; not meant to resolve anything real.
+        """
+
+        def get_taxid_chain(self, taxid):
+            return [taxid]
+
+        def get_rank(self, taxid):
+            return 'genus'
+
+        def get_name(self, taxid):
+            return f'FakeGenus{taxid}'
+
+        def get_synonyms(self, taxid):
+            return []
+
     class FakeTaxonAssemblyGatherer:
         # Class attribute (not set in __init__) so tests can
         # monkeypatch.setattr(fake_cls, "is_viral", True) BEFORE calling
@@ -74,6 +92,7 @@ def fake_gatherer_class(monkeypatch):
             self.taxon_name = taxon
             self.taxon_rank = self.rank
             self.taxid = "12345"
+            self.taxonomy = FakeNCBITaxonomy()
             instances.append(self)
         
         def query_ncbi(self):
@@ -243,7 +262,7 @@ class TestTaxonCreateMode:
         monkeypatch.setattr(w, "_download_raw", patched_download_raw)
 
         def patched_qc(subclade_dir, raw_member_paths, taxon_label,
-                       query_assemblies=None):
+                       query_assemblies=None, **_kwargs):
             genomes_to_keep = subclade_dir / "genomes_to_keep"
             genomes_to_keep.mkdir(parents=True, exist_ok=True)
             (genomes_to_keep / "GCF_000001.1.fna").write_text(">fake1\nATCG\n")
@@ -544,7 +563,7 @@ class TestTaxonNameWithSpaces:
 
         qc_calls = []
         def patched_qc(subclade_dir, raw_member_paths, taxon_label,
-                       query_assemblies=None):
+                       query_assemblies=None, **_kwargs):
             qc_calls.append(taxon_label)
             genomes_to_keep = subclade_dir / "genomes_to_keep"
             genomes_to_keep.mkdir(parents=True, exist_ok=True)
@@ -609,7 +628,7 @@ class TestTaxonNameWithSpaces:
 
         qc_calls = []
         def patched_qc(subclade_dir, raw_member_paths, taxon_label,
-                       query_assemblies=None):
+                       query_assemblies=None, **_kwargs):
             qc_calls.append(taxon_label)
             genomes_to_keep = subclade_dir / "genomes_to_keep"
             genomes_to_keep.mkdir(parents=True, exist_ok=True)
@@ -775,7 +794,7 @@ class TestTaxonUpdateMode:
         ])
 
         # QC keeps only one of the two new downloads.
-        def fake_qc(subclade_dir, raw_member_paths, taxon_label, query_assemblies=None):
+        def fake_qc(subclade_dir, raw_member_paths, taxon_label, query_assemblies=None, **_kwargs):
             gtk = subclade_dir / "genomes_to_keep"
             gtk.mkdir(parents=True, exist_ok=True)
             (gtk / "GCF_000002.1.fna").write_text(">a\nACGT\n")  # GCF_000003.1 dropped
@@ -814,7 +833,7 @@ class TestTaxonUpdateMode:
             {"accession": "GCF_000002.1", "taxonomy": "d__Bacteria;g__Methylorubrum"},
         ])
 
-        def fake_qc_drops_all(subclade_dir, raw_member_paths, taxon_label, query_assemblies=None):
+        def fake_qc_drops_all(subclade_dir, raw_member_paths, taxon_label, query_assemblies=None, **_kwargs):
             gtk = subclade_dir / "genomes_to_keep"
             gtk.mkdir(parents=True, exist_ok=True)  # empty: everything dropped
             return gtk

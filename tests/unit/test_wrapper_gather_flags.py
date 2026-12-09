@@ -220,3 +220,193 @@ class TestQcToolArgParseValidation:
             wrapper_module.main()
         except SystemExit:
             pass
+
+
+# --- --checkm-marker-set / --checkm-reps / --checkm-taxon-min-genomes ---
+
+def test_checkm_marker_set_passed_through_when_set(Wrapper, tmp_path, recording_run):
+    w = _make_wrapper(Wrapper, tmp_path, checkm_marker_set="reps")
+    out = tmp_path / "dl"
+    _prep_genomes_to_keep(out)
+    w._download_genomes("SomeTaxon", out)
+    cmd = _get_gather_cmd(recording_run)
+    assert "--checkm-marker-set" in cmd
+    assert cmd[cmd.index("--checkm-marker-set") + 1] == "reps"
+
+
+def test_checkm_reps_passed_through_when_set(Wrapper, tmp_path, recording_run):
+    w = _make_wrapper(Wrapper, tmp_path, checkm_marker_set="reps", checkm_reps=4)
+    out = tmp_path / "dl"
+    _prep_genomes_to_keep(out)
+    w._download_genomes("SomeTaxon", out)
+    cmd = _get_gather_cmd(recording_run)
+    assert "--checkm-reps" in cmd
+    assert cmd[cmd.index("--checkm-reps") + 1] == "4"
+
+
+def test_checkm_taxon_min_genomes_passed_through_when_set(Wrapper, tmp_path, recording_run):
+    w = _make_wrapper(Wrapper, tmp_path, checkm_marker_set="taxon",
+                       checkm_taxon_min_genomes=15)
+    out = tmp_path / "dl"
+    _prep_genomes_to_keep(out)
+    w._download_genomes("SomeTaxon", out)
+    cmd = _get_gather_cmd(recording_run)
+    assert "--checkm-taxon-min-genomes" in cmd
+    assert cmd[cmd.index("--checkm-taxon-min-genomes") + 1] == "15"
+
+
+def test_checkm_marker_set_flags_absent_by_default(Wrapper, tmp_path, recording_run):
+    w = _make_wrapper(Wrapper, tmp_path)
+    out = tmp_path / "dl"
+    _prep_genomes_to_keep(out)
+    w._download_genomes("SomeTaxon", out)
+    cmd = _get_gather_cmd(recording_run)
+    assert "--checkm-marker-set" not in cmd
+    assert "--checkm-reps" not in cmd
+    assert "--checkm-taxon-min-genomes" not in cmd
+    assert "--checkm-taxon" not in cmd
+
+
+def test_checkm_marker_set_flags_omitted_under_bbmap(Wrapper, tmp_path, recording_run):
+    w = _make_wrapper(Wrapper, tmp_path, use_bbmap=True,
+                       checkm_marker_set="reps", checkm_reps=4)
+    out = tmp_path / "dl"
+    _prep_genomes_to_keep(out)
+    w._download_genomes("SomeTaxon", out)
+    cmd = _get_gather_cmd(recording_run)
+    assert "--use-bbmap" in cmd
+    assert "--checkm-marker-set" not in cmd
+    assert "--checkm-reps" not in cmd
+
+
+def test_checkm_taxon_only_sent_in_taxon_mode(Wrapper, tmp_path, recording_run):
+    """checkm_taxon (the per-call candidate list) should only reach argv
+    when checkm_marker_set == 'taxon' -- 'auto'/'reps'/'lineage' never need
+    it, so passing one through anyway must be a silent no-op, not an error.
+    """
+    out = tmp_path / "dl"
+    _prep_genomes_to_keep(out)
+
+    w_auto = _make_wrapper(Wrapper, tmp_path, checkm_marker_set="auto")
+    w_auto._download_genomes("SomeTaxon", out, checkm_taxon="species:Foo;genus:Bar")
+    cmd = _get_gather_cmd(recording_run)
+    assert "--checkm-taxon" not in cmd
+
+    recording_run.clear()
+    w_taxon = _make_wrapper(Wrapper, tmp_path, checkm_marker_set="taxon")
+    w_taxon._download_genomes("SomeTaxon", out, checkm_taxon="species:Foo;genus:Bar")
+    cmd = _get_gather_cmd(recording_run)
+    assert "--checkm-taxon" in cmd
+    assert cmd[cmd.index("--checkm-taxon") + 1] == "species:Foo;genus:Bar"
+
+
+class TestCheckmMarkerSetArgParseValidation:
+    def test_checkm_marker_set_with_checkm2_errors(self, wrapper_module, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(
+            wrapper_module.sys, "argv",
+            ["orthophyl_pipeline_wrapper.py", "--taxon", "X",
+             "--database-dir", str(tmp_path / "db"),
+             "--qc-tool", "checkm2", "--checkm-marker-set", "reps"],
+        )
+        with pytest.raises(SystemExit):
+            wrapper_module.main()
+        assert "checkm2" in capsys.readouterr().err
+
+    def test_checkm_marker_set_with_bbmap_errors(self, wrapper_module, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(
+            wrapper_module.sys, "argv",
+            ["orthophyl_pipeline_wrapper.py", "--taxon", "X",
+             "--database-dir", str(tmp_path / "db"),
+             "--use-bbmap", "--checkm-reps", "4"],
+        )
+        with pytest.raises(SystemExit):
+            wrapper_module.main()
+        assert "bbmap" in capsys.readouterr().err
+
+    def test_valid_checkm_marker_set_passes_validation(self, wrapper_module, monkeypatch, tmp_path):
+        monkeypatch.setattr(
+            wrapper_module.sys, "argv",
+            ["orthophyl_pipeline_wrapper.py", "--taxon", "X",
+             "--database-dir", str(tmp_path / "db"), "--dry-run",
+             "--qc-tool", "checkm1", "--checkm-marker-set", "auto",
+             "--checkm-reps", "6"],
+        )
+        try:
+            wrapper_module.main()
+        except SystemExit:
+            pass
+
+
+# --- PipelineWrapper._checkm_taxon_candidates ---
+
+class _FakeTaxonomyDB:
+    """Minimal stand-in for NCBITaxonomy, exercising only the methods
+    _checkm_taxon_candidates calls: get_taxid_chain/get_rank/get_name/
+    get_synonyms.
+    """
+
+    def __init__(self, chain, ranks, names, synonyms=None):
+        self._chain = chain
+        self._ranks = ranks
+        self._names = names
+        self._synonyms = synonyms or {}
+
+    def get_taxid_chain(self, taxid):
+        return self._chain
+
+    def get_rank(self, taxid):
+        return self._ranks.get(taxid, 'unknown')
+
+    def get_name(self, taxid):
+        return self._names.get(taxid, '')
+
+    def get_synonyms(self, taxid):
+        return self._synonyms.get(taxid, [])
+
+
+class TestCheckmTaxonCandidates:
+    def test_from_gtdb_string_most_specific_first(self, Wrapper, tmp_path):
+        w = _make_wrapper(Wrapper, tmp_path)
+        candidates = w._checkm_taxon_candidates(
+            taxonomy="d__Bacteria;p__Firmicutes;c__Bacilli;o__Bacillales;"
+                     "f__Bacillaceae;g__Bacillus;s__Bacillus anthracis")
+        parsed = [tuple(tok.split(':', 1)) for tok in candidates.split(';')]
+        ranks = [r for r, _ in parsed]
+        assert ranks.index('species') < ranks.index('genus') < ranks.index('domain')
+        assert ('species', 'Bacillus anthracis') in parsed
+        assert ('genus', 'Bacillus') in parsed
+
+    def test_gtdb_polyphyly_suffix_stripped_variant_added(self, Wrapper, tmp_path):
+        w = _make_wrapper(Wrapper, tmp_path)
+        candidates = w._checkm_taxon_candidates(
+            taxonomy="d__Bacteria;p__Firmicutes;c__Bacilli;o__Bacillales;"
+                     "f__Bacillaceae;g__Bacillus_A;s__Bacillus_A anthracis")
+        parsed = [tuple(tok.split(':', 1)) for tok in candidates.split(';')]
+        assert ('genus', 'Bacillus_A') in parsed
+        assert ('genus', 'Bacillus') in parsed
+
+    def test_from_taxid_chain_with_synonym(self, Wrapper, tmp_path):
+        w = _make_wrapper(Wrapper, tmp_path)
+        db = _FakeTaxonomyDB(
+            chain=['1392', '1386', '186817', '2'],
+            ranks={'1392': 'species', '1386': 'genus',
+                   '186817': 'order', '2': 'superkingdom'},
+            names={'1392': 'Bacillus anthracis', '1386': 'Bacillus',
+                   '186817': 'Bacillales', '2': 'Bacteria'},
+            synonyms={'1386': ['Firmicutes-era Bacillus']},
+        )
+        candidates = w._checkm_taxon_candidates(taxid='1392', taxonomy_db=db)
+        parsed = [tuple(tok.split(':', 1)) for tok in candidates.split(';')]
+        assert parsed[0] == ('species', 'Bacillus anthracis')
+        assert ('genus', 'Bacillus') in parsed
+        assert ('genus', 'Firmicutes-era Bacillus') in parsed
+        assert ('domain', 'Bacteria') in parsed
+
+    def test_no_candidates_returns_none(self, Wrapper, tmp_path):
+        w = _make_wrapper(Wrapper, tmp_path)
+        assert w._checkm_taxon_candidates() is None
+        # No "rank__name"-style tokens at all -- nothing for the GTDB-string
+        # parser to key off of (an unrecognized-but-well-formed rank letter,
+        # e.g. "g__MadeUpClade", DOES resolve -- genus:MadeUpClade -- since
+        # the parser trusts whatever name sits after a known rank prefix).
+        assert w._checkm_taxon_candidates(taxonomy="not a taxonomy string") is None

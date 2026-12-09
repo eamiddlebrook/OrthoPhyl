@@ -93,6 +93,29 @@ class PipelineWrapper:
     # Valid GTDB rank letters, domain -> species.
     _GTDB_RANK_LETTERS = ('d', 'p', 'c', 'o', 'f', 'g', 's')
 
+    # NCBI taxdump rank names -> CheckM's own `checkm taxon_list` rank
+    # vocabulary, for _checkm_taxon_candidates. NCBI's root rank is
+    # 'superkingdom' (CheckM calls it 'domain'); everything else passes
+    # through unchanged. Intermediate/unmapped NCBI ranks (e.g. 'no rank',
+    # 'subphylum') are simply skipped by the caller -- they have no CheckM
+    # taxon_list counterpart.
+    _NCBI_RANK_TO_CHECKM = {
+        'superkingdom': 'domain',
+        'domain': 'domain',
+        'phylum': 'phylum',
+        'class': 'class',
+        'order': 'order',
+        'family': 'family',
+        'genus': 'genus',
+        'species': 'species',
+    }
+
+    # GTDB taxonomy-string rank-letter prefixes -> the same CheckM rank words.
+    _GTDB_PREFIX_TO_CHECKM_RANK = {
+        'd': 'domain', 'p': 'phylum', 'c': 'class',
+        'o': 'order', 'f': 'family', 'g': 'genus', 's': 'species',
+    }
+
     # Mirrors control_file.defaults' IQtree_CDS_speciestree_options. Used only
     # to validate --iqtree-fast against the base string that will actually be
     # in effect (this value, unless --iqtree-options replaces it) -- NOT
@@ -121,6 +144,9 @@ class PipelineWrapper:
         checkm_threads: Optional[int] = None,
         qc_tool: Optional[str] = None,
         gplace_max_memory: Optional[str] = None,
+        checkm_marker_set: Optional[str] = None,
+        checkm_reps: Optional[int] = None,
+        checkm_taxon_min_genomes: Optional[int] = None,
         must_keep: Optional[str] = None,
         keep_failing_query: bool = False,
         ani_shortlist: int = 20,
@@ -172,6 +198,7 @@ class PipelineWrapper:
         geo_highlight: Optional[str] = None,
         geo_query_top_k: int = 25,
         geo_ror: bool = False,
+        geo_scatter_max_pairs: int = 200000,
     ):
         # Validate mutually exclusive mode flags (--input / --taxon / --genome-dir)
         modes_given = sum(bool(x) for x in (input_file, taxon, genome_dir))
@@ -244,6 +271,19 @@ class PipelineWrapper:
         #   CheckM2.
         self.qc_tool = qc_tool
         self.gplace_max_memory = gplace_max_memory
+        # checkm_marker_set/checkm_reps/checkm_taxon_min_genomes : CheckM1-only
+        #   marker-set selection mode (None lets gather_filter_asms.sh's own
+        #   default -- 'auto' -- apply; same None-means-gather-default pattern
+        #   as qc_tool). checkm_taxon itself is NOT a constructor param: it's
+        #   a per-build value (candidates built from each build's own taxon/
+        #   taxonomy), computed on demand by _checkm_taxon_candidates and
+        #   threaded through _download_genomes/_qc_subclade/_run_megatree
+        #   call sites instead. Rejected together with --qc-tool checkm2 /
+        #   --use-bbmap in main() -- CheckM2 has no marker-set-selection
+        #   concept and bbmap skips CheckM entirely.
+        self.checkm_marker_set = checkm_marker_set
+        self.checkm_reps = checkm_reps
+        self.checkm_taxon_min_genomes = checkm_taxon_min_genomes
         # Genome-retention controls, passed through to gather_filter_asms.sh.
         #   must_keep : comma-sep accession list OR path to a file (one per line);
         #               these must survive QC or the download aborts.
@@ -491,6 +531,13 @@ class PipelineWrapper:
         self.geo_highlight = geo_highlight
         self.geo_query_top_k = geo_query_top_k
         self._geo_query_ids: set = set()
+        # Companion geo-vs-patristic-distance scatter/density figure, via
+        #   python_scripts/geo_patristic_scatter.py (see _generate_geo_figures).
+        #   Country-level geo distance only (no per-sample lat/lon), so this
+        #   caps the all-pairs set the same way --geo-top-k bounds the map's
+        #   pair-line count, just at genome-pair instead of cross-country-only
+        #   granularity.
+        self.geo_scatter_max_pairs = geo_scatter_max_pairs
         # --geo-ror: opt-in ROR lookup during metadata gathering (gather_filter_
         #   asms.sh's annotate_geo_provenance step), for the submitter_km /
         #   latlon_vs_submitter columns. Independent of --geo (figure
@@ -507,6 +554,7 @@ class PipelineWrapper:
         self.subsampler = self.script_dir / "python_scripts" / "subsample_genomes.py"
         self.megatree_grafter = self.script_dir / "python_scripts" / "megatree_graft.py"
         self.geo_figures_script = self.script_dir / "python_scripts" / "annotate_tree_by_country.py"
+        self.geo_scatter_script = self.script_dir / "python_scripts" / "geo_patristic_scatter.py"
         self.orthophyl_script = self.script_dir / "OrthoPhyl.sh"
         self.releaf_script = self.script_dir / "ReLeaf.sh"
         # NCBI viral annotation downloader (Task 2) -- a fixed internal script,
@@ -673,6 +721,79 @@ class PipelineWrapper:
             f'explicitly, e.g.: --clade-taxonomy "{template}"')
         return taxonomy, False
 
+    def _checkm_taxon_candidates(
+        self,
+        taxonomy: Optional[str] = None,
+        taxid: Optional[str] = None,
+        taxonomy_db=None,
+    ) -> Optional[str]:
+        """Build a '--checkm-taxon' "rank:Name;rank:Name" candidate list
+        (most specific first) for CheckM1's `--checkm-marker-set taxon` mode.
+
+        Two independent sources, both optional and additive:
+          - taxid + taxonomy_db (an NCBITaxonomy instance, e.g.
+            gatherer.taxonomy): walks the taxid's full lineage via
+            get_taxid_chain, mapping each NCBI rank to CheckM's rank
+            vocabulary (_NCBI_RANK_TO_CHECKM) and adding both the scientific
+            name and any names.dmp synonyms (e.g. CheckM's 2015-era
+            "Firmicutes" for current "Bacillota") -- synonyms matter because
+            CheckM's own taxon_list predates current nomenclature.
+          - taxonomy: a GTDB-format string ("d__...;p__...;...;g__Foo"),
+            parsed rank-by-rank via its letter prefixes
+            (_GTDB_PREFIX_TO_CHECKM_RANK). At genus/species, also adds a
+            variant with any GTDB polyphyly suffix (e.g. "Bacillus_A" ->
+            "Bacillus") stripped, since CheckM's reference predates GTDB's
+            splits.
+
+        Candidates from both sources are merged, most-specific-first,
+        de-duplicated by (rank, lowercased name). Returns None if neither
+        source yields anything (e.g. a --genome-dir clade name that didn't
+        resolve against the local taxdump) -- callers should treat that as
+        "no taxon candidates available" and let --checkm-marker-set taxon
+        fall back to auto (the gather script's own behavior when
+        --checkm-taxon is empty).
+        """
+        candidates = []  # [(rank, name), ...], most specific first
+        seen = set()
+
+        def _add(rank, name):
+            name = (name or '').strip()
+            if not name or (rank, name.lower()) in seen:
+                return
+            seen.add((rank, name.lower()))
+            candidates.append((rank, name))
+
+        if taxid and taxonomy_db is not None:
+            try:
+                chain = taxonomy_db.get_taxid_chain(str(taxid))
+            except Exception:
+                chain = []
+            for tid in chain:
+                rank = self._NCBI_RANK_TO_CHECKM.get(taxonomy_db.get_rank(tid))
+                if not rank:
+                    continue
+                _add(rank, taxonomy_db.get_name(tid))
+                for syn in taxonomy_db.get_synonyms(tid):
+                    _add(rank, syn)
+
+        if taxonomy:
+            tokens = [t for t in taxonomy.split(';') if '__' in t]
+            for tok in reversed(tokens):  # taxonomy strings are domain-first
+                prefix, _, name = tok.partition('__')
+                rank = self._GTDB_PREFIX_TO_CHECKM_RANK.get(prefix.strip())
+                if not rank:
+                    continue
+                name = name.strip()
+                _add(rank, name)
+                if rank in ('genus', 'species'):
+                    stripped = re.sub(r'_[A-Z]+$', '', name)
+                    if stripped != name:
+                        _add(rank, stripped)
+
+        if not candidates:
+            return None
+        return ';'.join(f"{rank}:{name}" for rank, name in candidates)
+
     def run(self):
         """Main execution pipeline."""
         try:
@@ -713,7 +834,8 @@ class PipelineWrapper:
                 logger.info(f"  QC tool: {self.qc_tool or 'auto'}")
                 logger.info(f"  CheckM threads override: {self.checkm_threads or 'auto'}")
                 logger.info(f"  CheckM1 --gplace_max_memory override: {self.gplace_max_memory or 'auto'}")
-            
+                logger.info(f"  CheckM1 marker-set mode: {self.checkm_marker_set or 'auto'}")
+
             # Phase 1: Initialization
             self._phase_initialization()
             
@@ -1438,6 +1560,12 @@ class PipelineWrapper:
         raw_count = len(raw_files)
         logger.info(f"  Raw genomes downloaded: {raw_count}")
 
+        # Batch-mode novel taxa have a GTDB taxonomy string (from the router's
+        # download decision) but no NCBI taxid -- only the taxonomy-string
+        # source of _checkm_taxon_candidates applies here (no synonym lookup).
+        checkm_taxon = self._checkm_taxon_candidates(
+            taxonomy=assemblies[0]['download_taxonomy'])
+
         # ---- Opt-in megatree: partition -> per-subclade trees -> backbone graft ----
         # When --megatree is set, an oversized taxon is covered in full instead of
         # subsampled. Under the ceiling this collapses to the normal single tree.
@@ -1445,7 +1573,8 @@ class PipelineWrapper:
             self._run_megatree(
                 taxon_name=taxon_name, raw_dir=raw_dir,
                 query_assemblies=assemblies,
-                taxonomy=assemblies[0]['download_taxonomy'])
+                taxonomy=assemblies[0]['download_taxonomy'],
+                checkm_taxon=checkm_taxon)
             return
 
         # ---- Stage 2: cap tree size (default = diverse subsample) ----
@@ -1472,12 +1601,13 @@ class PipelineWrapper:
             taxon_name=taxon_name, entry=entry, raw_dir=raw_dir,
             query_assemblies=assemblies,
             taxonomy=assemblies[0]['download_taxonomy'],
-            is_subclade=False)
+            is_subclade=False, checkm_taxon=checkm_taxon)
 
     def _run_megatree(self, taxon_name: str, raw_dir: Path,
                       query_assemblies: List[Dict], taxonomy: str,
                       taxonomy_source: str = 'ncbi',
-                      qc_applied: bool = True) -> None:
+                      qc_applied: bool = True,
+                      checkm_taxon: Optional[str] = None) -> None:
         """Opt-in large-taxon strategy: partition -> per-subclade trees -> graft.
 
         For an oversized taxon (raw count > max_tree_genomes) build FULL coverage
@@ -1509,6 +1639,12 @@ class PipelineWrapper:
         straight through to every DB-creation call this method makes
         (backbone, every subclade, every lazy registration) -- the
         --genome-dir local megatree path passes 'user_supplied'/True.
+
+        checkm_taxon (optional): computed ONCE by the caller from the whole
+        taxon's own taxonomy/taxid (see _checkm_taxon_candidates), then
+        passed straight through to every subclade's QC call -- every
+        subclade inherits the parent taxon's candidates rather than each
+        re-deriving its own from a synthetic subclade label.
         """
         logger.info("\n" + "=" * 70)
         logger.info(f"MEGATREE: full-coverage build for {taxon_name}")
@@ -1546,13 +1682,15 @@ class PipelineWrapper:
                 taxon_name=taxon_name, raw_dir=raw_dir, subclades=subclades,
                 query_by_subclade=query_by_subclade, taxonomy=taxonomy,
                 backbone_dir=backbone_dir, backbone_out=backbone_out,
-                taxonomy_source=taxonomy_source, qc_applied=qc_applied)
+                taxonomy_source=taxonomy_source, qc_applied=qc_applied,
+                checkm_taxon=checkm_taxon)
         else:
             subclade_specs = self._build_megatree_subclades_independent(
                 taxon_name=taxon_name, raw_dir=raw_dir, subclades=subclades,
                 query_by_subclade=query_by_subclade, taxonomy=taxonomy,
                 backbone_dir=backbone_dir,
-                taxonomy_source=taxonomy_source, qc_applied=qc_applied)
+                taxonomy_source=taxonomy_source, qc_applied=qc_applied,
+                checkm_taxon=checkm_taxon)
 
             # Backbone tree built AFTER subclades in the default order.
             if self._check_checkpoint(f"megatree_backbone_{taxon_name}") and self.resume:
@@ -1654,7 +1792,8 @@ class PipelineWrapper:
             self, taxon_name: str, raw_dir: Path, subclades: List[Dict],
             query_by_subclade: Dict[str, List[Dict]], taxonomy: str,
             backbone_dir: Path, taxonomy_source: str = 'ncbi',
-            qc_applied: bool = True) -> Dict[str, Dict]:
+            qc_applied: bool = True,
+            checkm_taxon: Optional[str] = None) -> Dict[str, Dict]:
         """Default --megatree order: build each subclade's own full tree
         FIRST (independent OrthoFinder run per subclade), then pick its
         backbone reps from the result. Returns {sc_name: {tree, reps}}.
@@ -1679,7 +1818,8 @@ class PipelineWrapper:
                 self._register_lazy_subclade(
                     taxon_name=taxon_name, entry=entry, raw_dir=raw_dir,
                     taxonomy=taxonomy, backbone_dir=backbone_dir,
-                    taxonomy_source=taxonomy_source, qc_applied=qc_applied)
+                    taxonomy_source=taxonomy_source, qc_applied=qc_applied,
+                    checkm_taxon=checkm_taxon)
                 continue
 
             logger.info(f"\n  Building subclade {sc_name} "
@@ -1689,7 +1829,8 @@ class PipelineWrapper:
                 taxon_name=taxon_name, entry=entry, raw_dir=raw_dir,
                 query_assemblies=queries_here, taxonomy=taxonomy,
                 is_subclade=True,
-                taxonomy_source=taxonomy_source, qc_applied=qc_applied)
+                taxonomy_source=taxonomy_source, qc_applied=qc_applied,
+                checkm_taxon=checkm_taxon)
 
             # Backbone reps: diverse pick over this subclade's QC-kept genomes,
             # seeded by its queries so they anchor the backbone.
@@ -1710,7 +1851,8 @@ class PipelineWrapper:
             query_by_subclade: Dict[str, List[Dict]], taxonomy: str,
             backbone_dir: Path, backbone_out: Path,
             taxonomy_source: str = 'ncbi',
-            qc_applied: bool = True) -> Dict[str, Dict]:
+            qc_applied: bool = True,
+            checkm_taxon: Optional[str] = None) -> Dict[str, Dict]:
         """--megatree-hmm-reuse order: QC every subclade and pick its backbone
         reps FIRST, build the backbone tree (producing hmms_final/), THEN
         build every subclade passing --hmm-assign-dir so it shares the
@@ -1743,7 +1885,8 @@ class PipelineWrapper:
                 self._register_lazy_subclade(
                     taxon_name=taxon_name, entry=entry, raw_dir=raw_dir,
                     taxonomy=taxonomy, backbone_dir=backbone_dir,
-                    taxonomy_source=taxonomy_source, qc_applied=qc_applied)
+                    taxonomy_source=taxonomy_source, qc_applied=qc_applied,
+                    checkm_taxon=checkm_taxon)
                 continue
             buildable_entries.append(entry)
 
@@ -1760,7 +1903,7 @@ class PipelineWrapper:
             else:
                 genomes_to_keep = self._qc_subclade(
                     subclade_dir, raw_members, taxon_label=sc_name,
-                    query_assemblies=queries_here)
+                    query_assemblies=queries_here, checkm_taxon=checkm_taxon)
                 self._write_checkpoint(f"qc_{sc_name}")
             genomes_to_keep_by_subclade[sc_name] = genomes_to_keep
 
@@ -1808,7 +1951,8 @@ class PipelineWrapper:
                 is_subclade=True, hmm_assign_dir=hmm_assign_dir,
                 genomes_to_keep=genomes_to_keep_by_subclade.get(sc_name),
                 skip_hmm_assign_leftover=self.megatree_hmm_reuse_skip_leftover,
-                taxonomy_source=taxonomy_source, qc_applied=qc_applied)
+                taxonomy_source=taxonomy_source, qc_applied=qc_applied,
+                checkm_taxon=checkm_taxon)
 
             sc_tree = self._locate_species_tree(
                 self.orthophyl_dir / "orthophyl_runs" / sc_name)
@@ -1971,9 +2115,14 @@ class PipelineWrapper:
 
     def _generate_geo_figures(self, tree_file: Path, label: str,
                               metadata_file: Optional[Path] = None) -> None:
-        """Render a country-annotated tree + world map for one published tree.
+        """Render a country-annotated tree + world map, plus a geo-vs-patristic
+        -distance scatter/density figure, for one published tree.
 
-        Shells out to annotate_tree_by_country.py. Figure generation is
+        Shells out to annotate_tree_by_country.py for the tree/map, then to
+        geo_patristic_scatter.py for the scatter/density figure (country-
+        centroid geo distance vs. patristic distance, over all genome pairs
+        with a known, geocodable country -- capped/subsampled at
+        --geo-scatter-max-pairs). Figure generation is
         NON-FATAL by design (see CLAUDE.md's --geo architecture note): a
         failure here is logged as a warning, not raised, so a cosmetic
         rendering problem never takes down a multi-hour pipeline run after
@@ -2019,20 +2168,52 @@ class PipelineWrapper:
         self._log_command(cmd)
         if self.dry_run:
             logger.info(f"  [DRY RUN] Would generate geo figures for {label}")
+        else:
+            try:
+                env = dict(os.environ, QT_QPA_PLATFORM='offscreen')
+                log_file = self.logs_dir / f"geo_{label}.log"
+                with open(log_file, 'w') as f:
+                    result = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT,
+                                            text=True, env=env)
+                if result.returncode != 0:
+                    logger.warning(f"  ⚠ --geo figure generation failed for {label} "
+                                    f"(exit {result.returncode}); see {log_file}")
+                else:
+                    logger.info(f"  ✓ Geo figures generated for {label}: {figures_dir}")
+            except OSError as e:
+                logger.warning(f"  ⚠ --geo figure generation failed for {label}: {e}")
+
+        # Companion geo-vs-patristic-distance scatter/density figure. A separate
+        #   script and subprocess (not folded into annotate_tree_by_country.py's
+        #   run above) so a failure in one never blocks the other, matching the
+        #   non-fatal-figures design this whole method follows.
+        scatter_cmd = [sys.executable, str(self.geo_scatter_script),
+                       '--tree', str(tree_file),
+                       '--out-dir', str(figures_dir),
+                       '--label', label,
+                       '--format', self.geo_format,
+                       '--max-pairs', str(self.geo_scatter_max_pairs)]
+        if metadata_file is not None:
+            scatter_cmd.extend(['--metadata', str(metadata_file)])
+        if self.geo_tsv is not None:
+            scatter_cmd.extend(['--geo-tsv', str(self.geo_tsv)])
+
+        self._log_command(scatter_cmd)
+        if self.dry_run:
+            logger.info(f"  [DRY RUN] Would generate geo-vs-patristic scatter for {label}")
             return
         try:
-            env = dict(os.environ, QT_QPA_PLATFORM='offscreen')
-            log_file = self.logs_dir / f"geo_{label}.log"
+            log_file = self.logs_dir / f"geo_scatter_{label}.log"
             with open(log_file, 'w') as f:
-                result = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT,
-                                        text=True, env=env)
+                result = subprocess.run(scatter_cmd, stdout=f, stderr=subprocess.STDOUT,
+                                        text=True, env=dict(os.environ, QT_QPA_PLATFORM='offscreen'))
             if result.returncode != 0:
-                logger.warning(f"  ⚠ --geo figure generation failed for {label} "
+                logger.warning(f"  ⚠ --geo scatter figure generation failed for {label} "
                                 f"(exit {result.returncode}); see {log_file}")
             else:
-                logger.info(f"  ✓ Geo figures generated for {label}: {figures_dir}")
+                logger.info(f"  ✓ Geo scatter figure generated for {label}: {figures_dir}")
         except OSError as e:
-            logger.warning(f"  ⚠ --geo figure generation failed for {label}: {e}")
+            logger.warning(f"  ⚠ --geo scatter figure generation failed for {label}: {e}")
 
     def _phase_subclade_build(self, subclade_build_batch: Dict[str, List[Dict]]):
         """Phase 3c: build lazily-registered subclades on demand, then ReLeaf.
@@ -2141,7 +2322,8 @@ class PipelineWrapper:
                         genomes_to_keep: Optional[Path] = None,
                         skip_hmm_assign_leftover: bool = False,
                         taxonomy_source: str = 'ncbi',
-                        qc_applied: bool = True):
+                        qc_applied: bool = True,
+                        checkm_taxon: Optional[str] = None):
         """QC one subclade's raw members, run OrthoPhyl, and create its DB entry.
 
         For the unpartitioned case (is_subclade=False) sc_name == taxon_name and
@@ -2163,6 +2345,10 @@ class PipelineWrapper:
         taxonomy_source/qc_applied (default 'ncbi'/True): provenance flags
         passed straight through to _create_database_entry. The --genome-dir
         local megatree path passes 'user_supplied'/True.
+
+        checkm_taxon (optional): forwarded to _qc_subclade -- see its
+        docstring. Unused when genomes_to_keep is already provided (QC
+        already ran elsewhere with this same value).
         """
         sc_name = entry['name']
         sc_id = entry.get('subclade_id')
@@ -2188,7 +2374,7 @@ class PipelineWrapper:
         else:
             genomes_to_keep = self._qc_subclade(
                 subclade_dir, raw_members, taxon_label=sc_name,
-                query_assemblies=query_assemblies)
+                query_assemblies=query_assemblies, checkm_taxon=checkm_taxon)
             self._write_checkpoint(f"qc_{ckey}")
 
         # Ensure query genomes present (fallback, e.g. --skip-download / dry-run).
@@ -2285,7 +2471,8 @@ class PipelineWrapper:
                                 raw_dir: Path, taxonomy: str,
                                 backbone_dir: Path,
                                 taxonomy_source: str = 'ncbi',
-                                qc_applied: bool = True) -> List[str]:
+                                qc_applied: bool = True,
+                                checkm_taxon: Optional[str] = None) -> List[str]:
         """Register a subclade as built=false (no full tree) via the DB creator.
 
         Still QCs this subclade and stages a few diverse backbone reps into
@@ -2314,6 +2501,9 @@ class PipelineWrapper:
         later on-demand build, since that promotes this same DB entry rather
         than creating a new one). The --genome-dir local megatree path
         passes 'user_supplied'/True.
+
+        checkm_taxon (optional): forwarded to _qc_subclade -- see its
+        docstring.
         """
         sc_name = entry['name']
         sc_id = entry.get('subclade_id')
@@ -2340,7 +2530,7 @@ class PipelineWrapper:
             try:
                 genomes_to_keep = self._qc_subclade(
                     subclade_dir, raw_members, taxon_label=sc_name,
-                    query_assemblies=[])
+                    query_assemblies=[], checkm_taxon=checkm_taxon)
                 self._write_checkpoint(f"qc_{sc_name}")
             except RuntimeError as e:
                 logger.warning(
@@ -2403,7 +2593,8 @@ class PipelineWrapper:
 
     def _download_genomes(self, taxon_name: str, output_dir: Path,
                           query_assemblies: Optional[List[Dict]] = None,
-                          download_only: bool = False, qc_only: bool = False):
+                          download_only: bool = False, qc_only: bool = False,
+                          checkm_taxon: Optional[str] = None):
         """Run gather_filter_asms.sh to download and/or QC-filter genomes.
 
         query_assemblies, if given, are the user's input assemblies; their FASTA
@@ -2419,6 +2610,16 @@ class PipelineWrapper:
           qc_only       : skip the download; assume <output_dir>/assemblies_all.TMP/
                           already holds the raw member FASTAs (the wrapper staged
                           them). Runs only CheckM2 QC + filtering -> genomes_to_keep/.
+
+        checkm_taxon : this build's own "rank:Name;rank:Name" candidate list
+                      (see _checkm_taxon_candidates), passed as --checkm-taxon
+                      only when self.checkm_marker_set == 'taxon'. Unlike
+                      checkm_marker_set/checkm_reps/checkm_taxon_min_genomes
+                      (constructor-level, apply to every build), this is
+                      computed per call site because it depends on each
+                      build's own taxon/taxonomy -- None here just means "no
+                      candidates resolved", which the gather script treats
+                      the same as --checkm-taxon unset (fall back to auto).
         """
         if download_only and qc_only:
             raise ValueError("download_only and qc_only are mutually exclusive")
@@ -2480,6 +2681,22 @@ class PipelineWrapper:
                 if self.gplace_max_memory:
                     cmd.extend(['--gplace-max-memory', self.gplace_max_memory])
                     logger.info(f"  CheckM1 --gplace_max_memory: {self.gplace_max_memory} (override)")
+                # CheckM1-only marker-set selection mode -- see
+                #   _checkm_taxon_candidates/__init__ comment. checkm_taxon
+                #   (per-call) only matters, and is only sent, in taxon mode.
+                if self.checkm_marker_set:
+                    cmd.extend(['--checkm-marker-set', self.checkm_marker_set])
+                    logger.info(f"  CheckM1 marker-set mode: {self.checkm_marker_set}")
+                if self.checkm_reps:
+                    cmd.extend(['--checkm-reps', str(self.checkm_reps)])
+                    logger.info(f"  CheckM1 reps: {self.checkm_reps} (override)")
+                if self.checkm_taxon_min_genomes:
+                    cmd.extend(['--checkm-taxon-min-genomes', str(self.checkm_taxon_min_genomes)])
+                    logger.info(f"  CheckM1 taxon-mode min-genomes floor: "
+                                f"{self.checkm_taxon_min_genomes} (override)")
+                if self.checkm_marker_set == 'taxon' and checkm_taxon:
+                    cmd.extend(['--checkm-taxon', checkm_taxon])
+                    logger.info(f"  CheckM1 taxon candidates: {checkm_taxon}")
 
             # Genome-retention controls. Pass the raw --must-keep value straight
             #   through -- the gather script resolves list-vs-file itself.
@@ -2721,12 +2938,19 @@ class PipelineWrapper:
 
     def _qc_subclade(self, subclade_dir: Path, raw_member_paths: List[Path],
                      taxon_label: str,
-                     query_assemblies: Optional[List[Dict]] = None) -> Path:
+                     query_assemblies: Optional[List[Dict]] = None,
+                     checkm_taxon: Optional[str] = None) -> Path:
         """QC one subclade's raw members via gather --qc-only.
 
         Stages the given raw member FASTAs into <subclade_dir>/assemblies_all.TMP/
         (symlinks, falling back to copies), then runs CheckM2 QC + filtering.
         Returns <subclade_dir>/genomes_to_keep.
+
+        checkm_taxon (optional): forwarded to _download_genomes -- see its
+        docstring. Megatree subclades pass the PARENT taxon's own candidates
+        (computed once by the caller), not ones re-derived from the
+        subclade's synthetic label, since the whole lineage point of taxon
+        mode is a real NCBI/GTDB taxonomy, which a subclade label isn't.
         """
         sys.path.insert(0, str(self.script_dir / "assembly_router"))
         from OP_database_tool import relative_symlink
@@ -2746,7 +2970,8 @@ class PipelineWrapper:
                     shutil.copy(src, dst)
 
         self._download_genomes(taxon_label, subclade_dir,
-                               query_assemblies=query_assemblies, qc_only=True)
+                               query_assemblies=query_assemblies, qc_only=True,
+                               checkm_taxon=checkm_taxon)
         return subclade_dir / "genomes_to_keep"
 
     def _must_keep_stems(self) -> List[str]:
@@ -3730,13 +3955,20 @@ class PipelineWrapper:
 
         taxonomy = gatherer.get_taxonomy_string()
 
+        # Taxon create mode has a real NCBI taxid (gatherer.taxid) plus its
+        # NCBITaxonomy instance (gatherer.taxonomy), so this gets the full
+        # taxid-chain + synonym treatment, not just the GTDB-string parse.
+        checkm_taxon = self._checkm_taxon_candidates(
+            taxonomy=taxonomy, taxid=gatherer.taxid, taxonomy_db=gatherer.taxonomy)
+
         # Opt-in megatree: full-coverage partition -> per-subclade trees -> graft.
         # Create mode has no query, so every subclade is built. Under the ceiling
         # this falls through to the normal single-tree path.
         if self.megatree and raw_count > self.max_tree_genomes:
             self._run_megatree(
                 taxon_name=safe_taxon, raw_dir=raw_dir,
-                query_assemblies=[], taxonomy=taxonomy)
+                query_assemblies=[], taxonomy=taxonomy,
+                checkm_taxon=checkm_taxon)
             logger.info("=" * 70)
             logger.info("TAXON MODE COMPLETE (megatree)!")
             logger.info("=" * 70)
@@ -3761,7 +3993,8 @@ class PipelineWrapper:
         # Single tree: QC the whole (possibly subsampled) raw set, build, and
         # create the taxon-flavored DB.
         genomes_to_keep = self._qc_subclade(
-            download_dir, raw_files, taxon_label=safe_taxon, query_assemblies=[])
+            download_dir, raw_files, taxon_label=safe_taxon, query_assemblies=[],
+            checkm_taxon=checkm_taxon)
         kept = (list(genomes_to_keep.glob("*.fna")) +
                 list(genomes_to_keep.glob("*.fasta")))
         if len(kept) < 4:
@@ -3971,8 +4204,11 @@ class PipelineWrapper:
         # no gather script is configured (CheckM2 unavailable).
         if self.gather_script:
             logger.info(f"\nQC-filtering {len(raw_files)} new assemblies (CheckM2)...")
+            checkm_taxon = self._checkm_taxon_candidates(
+                taxid=gatherer.taxid, taxonomy_db=gatherer.taxonomy)
             genomes_to_keep = self._qc_subclade(
-                download_dir, raw_files, taxon_label=safe_taxon)
+                download_dir, raw_files, taxon_label=safe_taxon,
+                checkm_taxon=checkm_taxon)
             kept = (list(genomes_to_keep.glob("*.fna")) +
                     list(genomes_to_keep.glob("*.fasta")))
             n_kept = len(kept)
@@ -4221,6 +4457,11 @@ class PipelineWrapper:
 
         staged_files = (list(staged_dir.glob("*.fna")) + list(staged_dir.glob("*.fasta")))
 
+        # --genome-dir has no NCBI taxid -- only the taxonomy-string source of
+        # _checkm_taxon_candidates applies (None if taxonomy didn't resolve
+        # against the local taxdump, i.e. is_routable is False above).
+        checkm_taxon = self._checkm_taxon_candidates(taxonomy=taxonomy)
+
         # ---- Opt-in megatree: full-coverage partition -> per-subclade trees ----
         # -> graft, instead of subsampling to one tree. Mirrors
         # _run_taxon_create_mode's megatree fork: local mode has no query
@@ -4236,7 +4477,8 @@ class PipelineWrapper:
             self._run_megatree(
                 taxon_name=safe, raw_dir=staged_dir,
                 query_assemblies=[], taxonomy=taxonomy,
-                taxonomy_source='user_supplied', qc_applied=True)
+                taxonomy_source='user_supplied', qc_applied=True,
+                checkm_taxon=checkm_taxon)
 
             tree_dir = self.results_dir / "trees" / "orthophyl"
             tree_dir.mkdir(parents=True, exist_ok=True)
@@ -4287,7 +4529,8 @@ class PipelineWrapper:
                 genomes_dir = qc_source_dir / "genomes_to_keep"
             else:
                 genomes_dir = self._qc_subclade(
-                    qc_source_dir, staged_files, taxon_label=safe)
+                    qc_source_dir, staged_files, taxon_label=safe,
+                    checkm_taxon=checkm_taxon)
                 self._write_checkpoint(f"qc_{safe}")
 
         kept = list(genomes_dir.glob("*.fna")) + list(genomes_dir.glob("*.fasta"))
@@ -4692,6 +4935,47 @@ Examples:
              "gather_filter_asms.sh auto-size it from available RAM. Ignored under CheckM2."
     )
     performance_group.add_argument(
+        '--checkm-marker-set',
+        choices=['auto', 'reps', 'lineage', 'taxon'],
+        default=None,
+        help="CheckM1-only: how to pick each genome's marker set, passed to "
+             "gather_filter_asms.sh's --checkm-marker-set. 'lineage' is today's "
+             "behavior (checkm lineage_wf placing every genome -- the memory-"
+             "hungry gPlace step). 'reps' places only --checkm-reps diverse "
+             "MASH representatives and copies each rep's marker-set chain onto "
+             "its nearest non-rep genomes, rescuing (re-placing) any genome "
+             "that comes up short under its borrowed set. 'auto' (the gather "
+             "script's own default) tries 'reps' and falls back to 'lineage' "
+             "whole-input if the reps disagree on a marker set -- the safety "
+             "net for a deep/heterogeneous clade (e.g. a class containing "
+             "multiple valid marker sets, like Rickettsiales within "
+             "Alphaproteobacteria) where nearest-rep borrowing would be wrong. "
+             "'taxon' instead runs checkm taxonomy_wf against the most "
+             "specific --checkm-taxon-min-genomes-qualifying named taxon "
+             "(computed automatically from the resolved NCBI/GTDB lineage) -- "
+             "coarser than 'reps'/'auto', explicit opt-in only. Default: let "
+             "gather_filter_asms.sh auto-pick ('auto'). Rejected together "
+             "with --qc-tool checkm2 / --use-bbmap (CheckM2 has no marker-"
+             "set-selection concept; bbmap skips CheckM entirely)."
+    )
+    performance_group.add_argument(
+        '--checkm-reps',
+        type=int,
+        default=None,
+        help="CheckM1 'reps'/'auto' marker-set modes only: how many diverse "
+             "MASH representatives to place with real checkm lineage_wf "
+             "(default: gather_filter_asms.sh's own default, 10)."
+    )
+    performance_group.add_argument(
+        '--checkm-taxon-min-genomes',
+        type=int,
+        default=None,
+        help="CheckM1 'taxon' marker-set mode only: minimum genome count a "
+             "named CheckM taxon_list entry must have to qualify as this "
+             "build's marker set (default: gather_filter_asms.sh's own "
+             "default, 20). Falls back to 'auto' if no candidate qualifies."
+    )
+    performance_group.add_argument(
         '--ani-shortlist',
         type=int,
         default=20,
@@ -4965,9 +5249,10 @@ Examples:
     geo_group.add_argument(
         '--geo',
         action='store_true',
-        help='Auto-generate a country-annotated tree and world map (with lines '
+        help='Auto-generate a country-annotated tree, a world map (with lines '
              'joining the --geo-top-k closest cross-country genome pairs by '
-             'patristic distance) for every tree this run publishes. Uses NCBI '
+             'patristic distance), and a geo-vs-patristic-distance scatter/'
+             'density figure for every tree this run publishes. Uses NCBI '
              'geo_loc_name metadata where available; --genome-dir mode has no '
              'such metadata and requires --geo-tsv. Figure generation failures '
              'are logged as warnings and do not fail the run; a missing '
@@ -5017,6 +5302,15 @@ Examples:
              'lines to on the dedicated query-centric map. Default 25.'
     )
     geo_group.add_argument(
+        '--geo-scatter-max-pairs',
+        type=int,
+        default=200000,
+        help='Implies --geo. Cap on genome pairs plotted in the geo-vs-'
+             'patristic-distance scatter/density figure. Above this, the '
+             'full all-pairs set is randomly (reproducibly) subsampled '
+             'rather than enumerated in full. Default 200000.'
+    )
+    geo_group.add_argument(
         '--geo-ror',
         action='store_true',
         help='Does NOT imply --geo (it affects metadata gathering, not '
@@ -5055,16 +5349,19 @@ Examples:
                     f"implying --megatree.")
         args.megatree = True
 
-    # --geo-tsv/--geo-top-k/--geo-highlight/--geo-query-top-k imply --geo,
-    # same pattern as the megatree flags above.
+    # --geo-tsv/--geo-top-k/--geo-highlight/--geo-query-top-k/
+    # --geo-scatter-max-pairs imply --geo, same pattern as the megatree
+    # flags above.
     if not args.geo and (args.geo_tsv is not None or args.geo_top_k != 100
                           or args.geo_highlight is not None
-                          or args.geo_query_top_k != 25):
+                          or args.geo_query_top_k != 25
+                          or args.geo_scatter_max_pairs != 200000):
         implied_by = [name for name, val in [
             ('--geo-tsv', args.geo_tsv is not None),
             ('--geo-top-k', args.geo_top_k != 100),
             ('--geo-highlight', args.geo_highlight is not None),
             ('--geo-query-top-k', args.geo_query_top_k != 25),
+            ('--geo-scatter-max-pairs', args.geo_scatter_max_pairs != 200000),
         ] if val]
         logger.info(f"  {' / '.join(implied_by)} given without --geo -- "
                     f"implying --geo.")
@@ -5078,6 +5375,20 @@ Examples:
         parser.error("--gplace-max-memory has no effect under --qc-tool checkm2 "
                       "(it configures CheckM1's gPlace step). Drop --qc-tool "
                       "checkm2, or drop --gplace-max-memory.")
+    checkm_marker_set_flags_set = any([
+        args.checkm_marker_set is not None,
+        args.checkm_reps is not None,
+        args.checkm_taxon_min_genomes is not None,
+    ])
+    if checkm_marker_set_flags_set and args.qc_tool == 'checkm2':
+        parser.error("--checkm-marker-set/--checkm-reps/--checkm-taxon-min-genomes "
+                      "have no effect under --qc-tool checkm2 (CheckM2 has no "
+                      "marker-set-selection concept -- it always uses DIAMOND). "
+                      "Drop --qc-tool checkm2, or drop these flags.")
+    if checkm_marker_set_flags_set and args.use_bbmap:
+        parser.error("--checkm-marker-set/--checkm-reps/--checkm-taxon-min-genomes "
+                      "have no effect under --use-bbmap (bbmap skips CheckM "
+                      "entirely). Drop --use-bbmap, or drop these flags.")
     if args.update_existing and not args.taxon:
         parser.error("--update-existing requires --taxon mode.")
     if args.genome_dir and not args.clade_name:
@@ -5133,6 +5444,9 @@ Examples:
         checkm_threads=args.checkm_threads,
         qc_tool=args.qc_tool,
         gplace_max_memory=args.gplace_max_memory,
+        checkm_marker_set=args.checkm_marker_set,
+        checkm_reps=args.checkm_reps,
+        checkm_taxon_min_genomes=args.checkm_taxon_min_genomes,
         must_keep=args.must_keep,
         keep_failing_query=args.keep_failing_query,
         ani_shortlist=args.ani_shortlist,
@@ -5171,6 +5485,7 @@ Examples:
         geo_highlight=args.geo_highlight,
         geo_query_top_k=args.geo_query_top_k,
         geo_ror=args.geo_ror,
+        geo_scatter_max_pairs=args.geo_scatter_max_pairs,
     )
 
     return wrapper.run()

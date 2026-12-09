@@ -19,11 +19,14 @@ checkm2 bbmap entrez-direct ncbi-datasets-cli
 then download the CheckM2 DIAMOND database once with:
 checkm2 database --download
 
-For CheckM1 (gPlace-based, --qc-tool checkm1) add checkm-genome>=1.4.0 and
-gtdb-gplace to the same env (mamba, not conda, is needed for a clean solve --
-conda's solver wants to downgrade an unrelated openjdk pin), then point it at
-reference data once with:
+For CheckM1 (gPlace-based, --qc-tool checkm1) add checkm-genome>=1.4.0,
+gtdb-gplace, and mash to the same env (mamba, not conda, is needed for a
+clean solve -- conda's solver wants to downgrade an unrelated openjdk pin),
+then point it at reference data once with:
 checkm data setRoot /path/to/checkm_data
+
+mash is only needed for --checkm-marker-set reps/auto (the default); it is
+unused under lineage/taxon and under --qc-tool checkm2.
 "
 	conda activate gather_genomes || exit
 fi
@@ -50,6 +53,21 @@ fi
 geo_provenance_tool="${gather_repo_root}/python_scripts/geo_provenance.py"
 if [ ! -f "$geo_provenance_tool" ]; then
 	echo "ERROR: helper not found: $geo_provenance_tool" >&2
+	echo "  (expected at <repo>/python_scripts/ relative to $gather_script_dir)" >&2
+	exit 1
+fi
+# Used only by CheckM1's --checkm-marker-set reps/auto/taxon modes (see
+#   get_stats_with_checkM1 below); checked up front for the same fail-fast
+#   reason as the helpers above.
+checkm1_marker_sets_tool="${gather_repo_root}/python_scripts/checkm1_marker_sets.py"
+if [ ! -f "$checkm1_marker_sets_tool" ]; then
+	echo "ERROR: helper not found: $checkm1_marker_sets_tool" >&2
+	echo "  (expected at <repo>/python_scripts/ relative to $gather_script_dir)" >&2
+	exit 1
+fi
+subsample_genomes_tool="${gather_repo_root}/python_scripts/subsample_genomes.py"
+if [ ! -f "$subsample_genomes_tool" ]; then
+	echo "ERROR: helper not found: $subsample_genomes_tool" >&2
 	echo "  (expected at <repo>/python_scripts/ relative to $gather_script_dir)" >&2
 	exit 1
 fi
@@ -107,6 +125,40 @@ checkm_threads_override=""
 #   calc_gplace_max_memory below). Empty means auto-size from RAM. Ignored
 #   under CheckM2.
 gplace_max_memory_override=""
+
+# CheckM1 marker-set selection mode (CheckM1 only -- ignored under CheckM2,
+#   with a warning). See get_stats_with_checkM1 below for the full mechanics:
+#     lineage: today's behavior, full `lineage_wf` placement for every genome.
+#     reps:    place only --checkm-reps diverse (MASH max-min) representatives,
+#              then borrow each rep's marker-set chain for every genome
+#              assigned to it by nearest-MASH-distance, with a rescue pass
+#              (real lineage_wf) for any genome that scores low under its
+#              borrowed set.
+#     auto:    like reps, but only trusts the borrowed sets if all reps agree
+#              on one selected marker set (the shallow/homogeneous-clade case);
+#              falls back to full lineage_wf if they disagree (a deep or
+#              heterogeneous clade may need different sets for different
+#              subclades) or if mash is unavailable or N is too small to
+#              bother sampling. This is the default.
+#     taxon:   use CheckM's named taxonomic marker set (`taxonomy_wf`) instead
+#              of a tree-placement set. Coarser than the others (see
+#              checkm_taxon_min_genomes below) -- explicit opt-in only.
+checkm_marker_set="auto"
+
+# --checkm-reps: how many diverse representatives to place under reps/auto.
+#   Empty means the default (10), applied once parsing is done so --checkm-reps
+#   is not required to precede --checkm-marker-set on the command line.
+checkm_reps_override=""
+
+# --checkm-taxon: "rank:Name;rank:Name;..." candidates for --checkm-marker-set
+#   taxon, most specific first (e.g. "species:Bacillus anthracis;genus:Bacillus").
+#   Required when checkm_marker_set=taxon; unused otherwise.
+checkm_taxon_arg=""
+
+# --checkm-taxon-min-genomes: floor on the genome count (per `checkm
+#   taxon_list`) a candidate taxon must have been built from to qualify, so
+#   taxon mode doesn't pick an undersized/unreliable named set. Default 20.
+checkm_taxon_min_genomes=20
 
 # Pick the thread count to pass to CheckM2's internal DIAMOND call.
 #   DIAMOND's memory scales heavily with thread count, separately from
@@ -234,6 +286,10 @@ for arg in "$@"; do
         --checkm-threads)       checkm_threads_override="$arg";    prev_flag=""; continue ;;
         --qc-tool)               qc_tool="$arg";                    prev_flag=""; continue ;;
         --gplace-max-memory)    gplace_max_memory_override="$arg"; prev_flag=""; continue ;;
+        --checkm-marker-set)    checkm_marker_set="$arg";          prev_flag=""; continue ;;
+        --checkm-reps)          checkm_reps_override="$arg";       prev_flag=""; continue ;;
+        --checkm-taxon)         checkm_taxon_arg="$arg";           prev_flag=""; continue ;;
+        --checkm-taxon-min-genomes) checkm_taxon_min_genomes="$arg"; prev_flag=""; continue ;;
     esac
     case "$arg" in
         --lowmem|--reduced_tree)
@@ -260,7 +316,11 @@ for arg in "$@"; do
         --checkm-threads=*)     checkm_threads_override="${arg#*=}" ;;
         --qc-tool=*)            qc_tool="${arg#*=}" ;;
         --gplace-max-memory=*)  gplace_max_memory_override="${arg#*=}" ;;
-        --query-genomes|--must-keep|--checkm-threads|--qc-tool|--gplace-max-memory) prev_flag="$arg" ;;
+        --checkm-marker-set=*)  checkm_marker_set="${arg#*=}" ;;
+        --checkm-reps=*)        checkm_reps_override="${arg#*=}" ;;
+        --checkm-taxon=*)       checkm_taxon_arg="${arg#*=}" ;;
+        --checkm-taxon-min-genomes=*) checkm_taxon_min_genomes="${arg#*=}" ;;
+        --query-genomes|--must-keep|--checkm-threads|--qc-tool|--gplace-max-memory|--checkm-marker-set|--checkm-reps|--checkm-taxon|--checkm-taxon-min-genomes) prev_flag="$arg" ;;
     esac
 done
 
@@ -306,6 +366,55 @@ esac
 if [[ -n "$lowmem_flag" && "$qc_tool" == "checkm1" ]]; then
     echo "NOTE: --lowmem/--reduced_tree has no effect under --qc-tool checkm1" \
         "(CheckM2-only flag); use --gplace-max-memory instead."
+fi
+
+# Resolve --checkm-marker-set now, for the same fail-fast reason as --qc-tool
+#   above. Only meaningful under CheckM1 -- warn and ignore otherwise rather
+#   than erroring, since the wrapper may pass these through unconditionally.
+if [ "$qc_tool" != "checkm1" ]; then
+    if [ "$checkm_marker_set" != "auto" ] || [ -n "$checkm_reps_override" ] \
+        || [ -n "$checkm_taxon_arg" ]; then
+        echo "NOTE: --checkm-marker-set/--checkm-reps/--checkm-taxon have no effect" \
+            "under --qc-tool $qc_tool (CheckM1-only); ignoring."
+    fi
+    checkm_marker_set="auto"
+else
+    case "$checkm_marker_set" in
+        auto|reps|lineage|taxon) ;;
+        *)
+            echo "ERROR: unknown --checkm-marker-set '$checkm_marker_set'" \
+                "(expected: auto, reps, lineage, taxon)" >&2
+            exit 1 ;;
+    esac
+    if ! [[ "$checkm_taxon_min_genomes" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: --checkm-taxon-min-genomes must be a non-negative integer," \
+            "got '$checkm_taxon_min_genomes'" >&2
+        exit 1
+    fi
+    if [ "$checkm_marker_set" = "taxon" ] && [ -z "$checkm_taxon_arg" ]; then
+        echo "ERROR: --checkm-marker-set taxon requires --checkm-taxon" \
+            "'rank:Name;rank:Name;...' (most specific first)" >&2
+        exit 1
+    fi
+    checkm_reps=${checkm_reps_override:-10}
+    if ! [[ "$checkm_reps" =~ ^[0-9]+$ ]] || [ "$checkm_reps" -lt 1 ]; then
+        echo "ERROR: --checkm-reps must be a positive integer, got '$checkm_reps'" >&2
+        exit 1
+    fi
+    if [[ "$checkm_marker_set" == "reps" || "$checkm_marker_set" == "auto" ]] \
+        && ! command -v mash >/dev/null 2>&1; then
+        if [ "$checkm_marker_set" = "auto" ]; then
+            echo "NOTE: --checkm-marker-set auto requested but 'mash' is not on PATH;" \
+                "falling back to full lineage_wf placement for every genome."
+            checkm_marker_set="lineage"
+        else
+            echo "ERROR: --checkm-marker-set reps requires 'mash' on PATH" \
+                "(used to pick diverse representatives)." >&2
+            exit 1
+        fi
+    fi
+    echo "CheckM1 marker-set mode: $checkm_marker_set" \
+        "$( [ "$checkm_marker_set" = "reps" -o "$checkm_marker_set" = "auto" ] && echo "(--checkm-reps $checkm_reps)" )"
 fi
 
 # Resolve the genome-retention inputs while still in the caller's CWD (the paths
@@ -1009,78 +1118,72 @@ get_stats_with_checkM () {
 	fi
 }
 
-get_stats_with_checkM1 () {
-	echo "############################################################"
-        echo "###### Run CheckM1 (gPlace) to get completeness,     ######"
-        echo "####### contamination and general assembly metrics  #######"
-        echo "############################################################"
-	# CheckM1 1.4.0 + gPlace (replaces the old pplacer placement step) removes
-	#   DIAMOND's unbounded per-block memory spikes entirely, but its own
-	#   --gplace_max_memory is only a soft hint (see calc_gplace_max_memory
-	#   above) -- so, like the pre-CheckM2 script, still batch the input to
-	#   bound how many genomes any single `checkm lineage_wf` call ever has to
-	#   place at once. 250 is the only batch size actually verified (prototype
-	#   test: 250 genomes / 4 threads / 3G cap -> 8.68GB peak, survived).
-	#   Overridable via $CHECKM1_BATCH_SIZE for testing smaller batches.
-	local checkm1_batch_size=${CHECKM1_BATCH_SIZE:-250}
-	checkM_input=$1
-	checkM_dir=$2
-	checkM_type=$3
-	suffix=$4
-
-	checkm_threads=$(calc_checkm1_threads)
-	gplace_cap=$(calc_gplace_max_memory)
-	echo "  Using $checkm_threads thread(s), --gplace_max_memory $gplace_cap for CheckM1" \
-		"(pipeline threads: $threads)"
-
-	# CheckM1 takes a folder + extension; -g selects already-called-genes
-	#   (protein) input. The gather scripts only ever pass "genome", but keep
-	#   the branch for parity with get_stats_with_checkM.
-	if [[ $checkM_type == "protien" ]]
+# Shared failure handling for a single checkm invocation (lineage_wf,
+#   taxonomy_wf, or analyze+qa) that is expected to write quality_report.tsv
+#   to $batch_out. $label is used only in messages (e.g. "batch 1 of 3",
+#   "representative placement", "analyze+qa", "taxonomy_wf genus Bacillus").
+_checkm1_check_batch_result () {
+	local rc="$1" batch_out="$2" label="$3"
+	local batch_report="${batch_out}/quality_report.tsv"
+	if [ "$rc" -ne 0 ]
 	then
-		checkM_args="-t $checkm_threads -g -x $suffix --tmpdir $TMPDIR --gplace_max_memory $gplace_cap"
-	elif [[ $checkM_type == "genome" ]]
-	then
-		checkM_args="-t $checkm_threads -x $suffix --tmpdir $TMPDIR --gplace_max_memory $gplace_cap"
-	else
-		echo "Unknown checkM input type" && exit
+		echo "ERROR: CheckM1 $label exited with code $rc." >&2
+		echo "       If this is an out-of-memory kill, re-run with a lower" >&2
+		echo "       --gplace-max-memory, a lower CHECKM1_BATCH_SIZE, fewer" >&2
+		echo "       --checkm-threads, --qc-tool checkm2, or --use-bbmap." >&2
+		echo "       If instead gPlace itself refused to start (\"--max_memory ..." >&2
+		echo "       is too small\"), the auto-sized cap was too low for this" >&2
+		echo "       host/batch -- re-run with a HIGHER --gplace-max-memory" >&2
+		echo "       (gPlace's own estimate is in the error above) or a lower" >&2
+		echo "       CHECKM1_BATCH_SIZE so fewer genomes are gPlaced at once." >&2
+		echo "       Aborting so unfiltered assemblies are NOT passed to OrthoPhyl." >&2
+		exit 1
 	fi
+	if [ ! -s "$batch_report" ]
+	then
+		echo "ERROR: CheckM1 $label produced no report output:" >&2
+		echo "       missing or empty $batch_report" >&2
+		echo "       CheckM1 likely crashed (possibly OOM). Aborting so unfiltered" >&2
+		echo "       assemblies are NOT passed to OrthoPhyl." >&2
+		exit 1
+	fi
+}
 
-	# A prior attempt that died at/after the `checkm lineage_wf` call below
-	#   (e.g. the data-root setup failure this function's caller guards
-	#   against, or an OOM kill on one batch) leaves $checkM_dir behind with
-	#   some batches already successfully completed. Resume rather than wipe:
-	#   re-batch idempotently (mkdir -p / ln -sf, safe to repeat as long as
-	#   $checkM_input hasn't changed between attempts -- the caller's contract
-	#   is that it doesn't), then skip any batch that already has a valid
-	#   quality_report.tsv in the execution loop below.
-	mkdir -p "$checkM_dir"
-	cd "$checkM_dir" || exit
+# Batch $in_dir into $batch_size-genome subsets under $out_dir and run real
+#   `checkm lineage_wf` on each -- today's full-placement behavior.
+#   --checkm-marker-set lineage uses this directly on the whole input;
+#   auto's disagreement fallback also uses it on the whole input; the
+#   reps/auto rescue pass (_checkm1_assign_and_finish below) uses it on just
+#   the small flagged subset. Resumable: a batch whose output already has a
+#   valid report is skipped.
+_checkm1_batched_lineage_wf () {
+	local in_dir="$1" out_dir="$2" args="$3" batch_size="$4" ext="$5"
 
-	# Split assemblies into $checkm1_batch_size-genome subsets via symlinks,
-	#   mirroring the pre-CheckM2 script's manual batching (same reasoning,
-	#   different knob: that script bounded pplacer's RAM this way, this one
-	#   bounds gPlace's). -r (relative) matters here: $I is absolute and
-	#   embeds whatever $wd string this invocation was given, which can be a
-	#   host path from a run outside any container. A plain `ln -s` bakes
-	#   that absolute string in, so the link dangles if a later resume reads
-	#   it back through a different bind mount (e.g. host path vs this
-	#   container's /databases). A relative link only encodes the path from
-	#   batch_K/ to assemblies_all.TMP/, which is invariant across mounts.
-	J=0
-	K=0
-	for I in $(ls "$checkM_input"/*."$suffix")
+	mkdir -p "$out_dir"
+	cd "$out_dir" || exit
+
+	# Split into $batch_size-genome subsets via symlinks, mirroring the
+	#   pre-CheckM2 script's manual batching (same reasoning, different knob:
+	#   that script bounded pplacer's RAM this way, this one bounds gPlace's).
+	#   -r (relative) matters here: $I is absolute and embeds whatever path
+	#   this invocation was given, which can be a host path from a run
+	#   outside any container. A plain `ln -s` bakes that absolute string in,
+	#   so the link dangles if a later resume reads it back through a
+	#   different bind mount. A relative link only encodes the path from
+	#   batch_K/ to $in_dir, which is invariant across mounts.
+	local J=0 K=0 I
+	for I in $(ls "$in_dir"/*."$ext")
 	do
-		if [ $((J % checkm1_batch_size)) -eq 0 ]
+		if [ $((J % batch_size)) -eq 0 ]
 		then
 			K=$((K+1))
-			mkdir -p "$checkM_dir"/batch_${K}
-			cd "$checkM_dir"/batch_${K} || exit
+			mkdir -p "$out_dir"/batch_${K}
+			cd "$out_dir"/batch_${K} || exit
 		fi
 		ln -sfr "$I" ./
 		J=$((J+1))
 	done
-	cd "$checkM_dir" || exit
+	cd "$out_dir" || exit
 
 	# checkm lineage_wf refuses to write into an existing output dir, unlike
 	#   CheckM2's --force, so each batch_N_out is created fresh by the call
@@ -1091,9 +1194,9 @@ get_stats_with_checkM1 () {
 	J=1
 	while [ $J -le $K ]
 	do
-		batch_in="$checkM_dir"/batch_${J}
-		batch_out="$checkM_dir"/batch_${J}_out
-		batch_report="${batch_out}/quality_report.tsv"
+		local batch_in="$out_dir"/batch_${J}
+		local batch_out="$out_dir"/batch_${J}_out
+		local batch_report="${batch_out}/quality_report.tsv"
 		if [ -s "$batch_report" ]
 		then
 			echo "  CheckM1 batch $J of $K already has a valid report -- resuming past it."
@@ -1101,58 +1204,394 @@ get_stats_with_checkM1 () {
 			continue
 		fi
 		rm -rf "$batch_out"
-		echo "  Running CheckM1 batch $J of $K with args: ${checkM_args}"
-		checkm lineage_wf ${checkM_args} "$batch_in" "$batch_out"
-		checkm_rc=$?
-		# CheckM1/gPlace can still be OOM-killed (SIGKILL -> exit 137) or fail
-		# silently. If we do not abort here, aggregation below produces a
-		# header-only/partial stats file and unfiltered assemblies get passed
-		# downstream. Fail loudly instead.
-		if [ $checkm_rc -ne 0 ]
+		echo "  Running CheckM1 lineage_wf batch $J of $K with args: ${args}"
+		checkm lineage_wf ${args} "$batch_in" "$batch_out"
+		_checkm1_check_batch_result $? "$batch_out" "batch $J of $K"
+		J=$((J+1))
+	done
+}
+
+# Place only $checkm_reps diverse (MASH max-min) representative genomes with
+#   real `checkm lineage_wf`, then record whether they all resolved to the
+#   same selected marker set. Used by both --checkm-marker-set reps (which
+#   proceeds regardless of agreement) and auto (which only trusts the
+#   borrowed sets if they agree). Reads globals set by the caller
+#   (checkM_input, checkM_dir, checkM_args, suffix, checkm_threads,
+#   checkm_reps); sets _reps_members_file, _reps_lineage_ms, _reps_agree,
+#   _reps_uid_summary for the caller to read back.
+_checkm1_decide_reps_agreement () {
+	local reps_root="$checkM_dir"/_reps
+	mkdir -p "$reps_root"
+	echo "  Picking $checkm_reps diverse representative genome(s) via MASH max-min..."
+	python3 "$subsample_genomes_tool" --genome-dir "$checkM_input" \
+		--out-dir "$reps_root" --n "$checkm_reps" --threads "$checkm_threads" \
+		|| { echo "ERROR: representative-genome selection (subsample_genomes.py) failed" >&2; exit 1; }
+	_reps_members_file="$reps_root"/subsample_members.txt
+	if [ ! -s "$_reps_members_file" ]
+	then
+		echo "ERROR: subsample_genomes.py produced no representative genomes" >&2
+		exit 1
+	fi
+
+	local reps_in="$reps_root"/bins
+	mkdir -p "$reps_in"
+	local member
+	while IFS= read -r member; do
+		[ -z "$member" ] && continue
+		ln -sfr "$checkM_input"/"$member" "$reps_in"/
+	done < "$_reps_members_file"
+
+	local reps_out="$reps_root"/lineage_out
+	if [ -s "$reps_out"/quality_report.tsv ]
+	then
+		echo "  Representative placement already has a valid report -- resuming past it."
+	else
+		rm -rf "$reps_out"
+		echo "  Running CheckM1 lineage_wf on $checkm_reps representative(s) (full placement)..."
+		checkm lineage_wf ${checkM_args} "$reps_in" "$reps_out"
+		_checkm1_check_batch_result $? "$reps_out" "representative placement"
+	fi
+	_reps_lineage_ms="$reps_out"/lineage.ms.gz
+	if [ ! -s "$_reps_lineage_ms" ]
+	then
+		echo "ERROR: CheckM1 did not write a lineage.ms for the representative run" \
+			"(expected at $_reps_lineage_ms)" >&2
+		exit 1
+	fi
+
+	# Extract each rep's selected marker-set UID from "Marker lineage", e.g.
+	#   "g__Bacillus (UID902)" -> UID902 -- the same extraction as
+	#   checkm1_marker_sets.py's parse_selected_uid, done inline with grep
+	#   rather than a per-rep python round-trip since it's a pure string pull.
+	local reps_quality="$reps_out"/quality_report.tsv
+	local rep_name lineage uid first_uid="" agree=true any_uid=false uid_summary=""
+	while IFS=$'\t' read -r rep_name lineage; do
+		[ "$rep_name" = "Bin Id" ] && continue
+		[ -z "$rep_name" ] && continue
+		uid=$(echo "$lineage" | grep -oE 'UID[0-9]+')
+		uid_summary="${uid_summary}${rep_name}=${uid:-none}; "
+		if [ -z "$uid" ]; then
+			agree=false
+		elif [ -z "$first_uid" ]; then
+			first_uid="$uid"
+			any_uid=true
+		elif [ "$uid" != "$first_uid" ]; then
+			agree=false
+		fi
+	done < <(awk -F'\t' '
+		FNR==1 { for (i=1;i<=NF;i++) col[$i]=i; next }
+		{ print $(col["Bin Id"])"\t"$(col["Marker lineage"]) }
+	' "$reps_quality")
+	[ "$any_uid" = false ] && agree=false
+	_reps_agree="$agree"
+	_reps_uid_summary="$uid_summary"
+	echo "  Representative marker-set UIDs: $uid_summary"
+}
+
+# Build the full-size lineage.ms by MASH-assigning every non-rep genome to
+#   its nearest representative (mash sketch/dist at the same k/s as
+#   subsample_genomes.py -- MUST match or the distances are meaningless),
+#   run `checkm analyze`+`qa` once over the WHOLE input with it, then rescue
+#   (real lineage_wf) any non-rep genome that scored below $MIN_completeness
+#   under its borrowed set. A wrong marker set mostly shows up as missing
+#   markers (low Completeness), which is why the rescue gate is Completeness-
+#   only, not the full filter_asm_by_stats set. Reads the rep-placement
+#   globals set by _checkm1_decide_reps_agreement, plus checkM_input,
+#   checkM_dir, checkM_args (for the rescue's real lineage_wf),
+#   checkM_args_noplace (analyze/qa don't accept --gplace_max_memory),
+#   suffix, checkm_threads, checkm1_batch_size, MIN_completeness.
+_checkm1_assign_and_finish () {
+	local reps_root="$checkM_dir"/_reps
+	local reps_in="$reps_root"/bins
+
+	echo "  Sketching representative(s) for nearest-rep assignment..."
+	mash sketch -k 17 -s 5000 -p "$checkm_threads" -o "$reps_root"/reps_combined "$reps_in"/*."$suffix" \
+		|| { echo "ERROR: mash sketch of representative genomes failed" >&2; exit 1; }
+
+	local assignment_tsv="$checkM_dir"/rep_assignment.tsv
+	: > "$assignment_tsv"
+	local member stem
+	while IFS= read -r member; do
+		[ -z "$member" ] && continue
+		stem="${member%.*}"
+		printf '%s\t%s\n' "$stem" "$stem" >> "$assignment_tsv"
+	done < "$_reps_members_file"
+
+	local dist_tsv="$checkM_dir"/rep_dist.tsv
+	: > "$dist_tsv"
+	local genome_path base
+	for genome_path in "$checkM_input"/*."$suffix"; do
+		base=$(basename "$genome_path")
+		grep -qxF "$base" "$_reps_members_file" && continue
+		stem="${base%.*}"
+		# genome_path is raw (unsketched), so mash sketches it on the fly -- pass
+		#   -k/-s matching reps_combined.msh's own sketch params or mash silently
+		#   skips the whole comparison (kmer-size-mismatch warning, no output).
+		#   Per `mash dist <reference> <query>` column order, genome_path is the
+		#   "reference" ($1, fixed/repeated every line) and reps_combined.msh's
+		#   members are the "query" ($2, varies per line) -- the rep name we want
+		#   is $2, not $1.
+		mash dist -k 17 -s 5000 "$genome_path" "$reps_root"/reps_combined.msh 2>/dev/null | \
+			awk -v q="$stem" -F'\t' '{ ref=$2; sub(/.*\//,"",ref); sub(/\.[^.]*$/,"",ref); print q"\t"ref"\t"$3 }' \
+			>> "$dist_tsv"
+	done
+
+	local nonrep_assignment="$checkM_dir"/rep_assignment_nonreps.tsv
+	python3 "$checkm1_marker_sets_tool" assign-reps --dist-tsv "$dist_tsv" \
+		--out "$nonrep_assignment" \
+		|| { echo "ERROR: nearest-representative assignment failed" >&2; exit 1; }
+	cat "$nonrep_assignment" >> "$assignment_tsv"
+
+	local combined_lineage_ms="$checkM_dir"/lineage.ms
+	python3 "$checkm1_marker_sets_tool" build-lineage-ms \
+		--rep-lineage-ms "$_reps_lineage_ms" --assignment "$assignment_tsv" \
+		--out "$combined_lineage_ms" \
+		|| { echo "ERROR: building the combined lineage.ms failed" >&2; exit 1; }
+
+	local analyze_out="$checkM_dir"/analyze_out
+	if [ -s "$analyze_out"/quality_report.tsv ]
+	then
+		echo "  CheckM1 analyze+qa already has a valid report -- resuming past it."
+	else
+		rm -rf "$analyze_out"
+		echo "  Running CheckM1 analyze+qa over all genomes with borrowed marker sets..."
+		checkm analyze ${checkM_args_noplace} "$combined_lineage_ms" "$checkM_input" "$analyze_out"
+		local analyze_rc=$?
+		if [ $analyze_rc -ne 0 ]
 		then
-			echo "ERROR: CheckM1 batch $J of $K exited with code $checkm_rc." >&2
-			echo "       If this is an out-of-memory kill, re-run with a lower" >&2
-			echo "       --gplace-max-memory, a lower CHECKM1_BATCH_SIZE, fewer" >&2
-			echo "       --checkm-threads, --qc-tool checkm2, or --use-bbmap." >&2
-			echo "       If instead gPlace itself refused to start (\"--max_memory ..." >&2
-			echo "       is too small\"), the auto-sized cap was too low for this" >&2
-			echo "       host/batch -- re-run with a HIGHER --gplace-max-memory" >&2
-			echo "       (gPlace's own estimate is in the error above) or a lower" >&2
-			echo "       CHECKM1_BATCH_SIZE so fewer genomes are gPlaced at once." >&2
+			echo "ERROR: CheckM1 analyze exited with code $analyze_rc." >&2
 			echo "       Aborting so unfiltered assemblies are NOT passed to OrthoPhyl." >&2
 			exit 1
 		fi
-		if [ ! -s "$batch_report" ]
-		then
-			echo "ERROR: CheckM1 batch $J of $K produced no report output:" >&2
-			echo "       missing or empty $batch_report" >&2
-			echo "       CheckM1 likely crashed (possibly OOM). Aborting so unfiltered" >&2
-			echo "       assemblies are NOT passed to OrthoPhyl." >&2
-			exit 1
-		fi
-		J=$((J+1))
-	done
+		# analyze doesn't write quality_report.tsv itself -- qa does, and must be
+		#   told explicitly to reproduce the file/format lineage_wf/taxonomy_wf
+		#   write automatically (confirmed against checkm's own
+		#   test_workflow_outputs.py: `qa -o 2 --tab_table -f <out>/quality_report.tsv`).
+		checkm qa -o 2 --tab_table -f "$analyze_out"/quality_report.tsv \
+			-t "$checkm_threads" --tmpdir "$TMPDIR" \
+			"$combined_lineage_ms" "$analyze_out"
+		_checkm1_check_batch_result $? "$analyze_out" "analyze+qa"
+	fi
 
-	# Aggregate CheckM1 output into the legacy 18-column stats layout that
-	#   filter_asm_by_stats consumes (it reads: acc[1], dup[11], completeness[12],
-	#   contamination[13], GC[14], Genome-size[16], scaff_N50[18]). Unlike
-	#   CheckM2, CheckM1's quality_report.tsv has real marker-copy-number
-	#   columns ("0".."5+"), so duplication_ratio is computed, not a
-	#   placeholder -- same formula the pre-CheckM2 script used against
-	#   bin_stats_ext.tsv: (5+copy*5 + 4copy*4 + 3copy*3 + 2copy*2) / markers.
-	#   Columns are matched by HEADER NAME, not position -- CheckM 1.4.0
-	#   changed bin_stats_ext.tsv to a gzipped per-line Python-dict-literal
-	#   format, so quality_report.tsv (stable, documented) is the only safe
-	#   source; this also matches the convention get_stats_with_checkM already
-	#   uses for CheckM2.
+	local rescue_in="$checkM_dir"/rescue_in
+	rm -rf "$rescue_in"
+	mkdir -p "$rescue_in"
+	local n_rescued=0
+	local flagged
+	while IFS= read -r flagged; do
+		[ -z "$flagged" ] && continue
+		grep -qxF "${flagged}.${suffix}" "$_reps_members_file" && continue
+		ln -sfr "$checkM_input"/"${flagged}.${suffix}" "$rescue_in"/
+		n_rescued=$((n_rescued+1))
+	done < <(awk -F'\t' -v min="$MIN_completeness" '
+		FNR==1 { for (i=1;i<=NF;i++) col[$i]=i; next }
+		{ if ($(col["Completeness"])+0 < min+0) print $(col["Bin Id"]) }
+	' "$analyze_out"/quality_report.tsv)
+
+	echo "  Rescue pass: $n_rescued non-representative genome(s) scored below" \
+		"MIN_completeness=$MIN_completeness under their borrowed marker set" \
+		"and will be re-run through real lineage_wf."
+	# _checkm1_batched_lineage_wf writes batch_N_out dirs directly under
+	#   $checkM_dir (alongside analyze_out) -- "batch" sorts after "analyze"
+	#   lexicographically, so the final aggregation glob (which globs in
+	#   sorted order and keeps the LAST row per Bin Id) picks up the rescued
+	#   genome's real-placement row over its earlier borrowed-set row.
+	if [ "$n_rescued" -gt 0 ]
+	then
+		_checkm1_batched_lineage_wf "$rescue_in" "$checkM_dir" "$checkM_args" \
+			"$checkm1_batch_size" "$suffix"
+	fi
+}
+
+# --checkm-marker-set auto's core decision, also used by taxon mode's
+#   fallback when no --checkm-taxon candidate qualifies. Checked here (not
+#   just at flag-parse time) because the taxon-mode fallback path can reach
+#   this at runtime without having gone through auto's parse-time mash check.
+_checkm1_auto_body () {
+	if ! command -v mash >/dev/null 2>&1
+	then
+		echo "  auto: 'mash' not on PATH -- running full lineage_wf placement for every genome."
+		_checkm1_batched_lineage_wf "$checkM_input" "$checkM_dir" "$checkM_args" "$checkm1_batch_size" "$suffix"
+		return
+	fi
+	local n_input
+	n_input=$(ls "$checkM_input"/*."$suffix" 2>/dev/null | wc -l)
+	if [ "$n_input" -le $((2 * checkm_reps)) ]
+	then
+		echo "  auto: only $n_input genome(s) for $checkm_reps representative(s)" \
+			"(N <= 2K) -- not enough to bother sampling; running full lineage_wf."
+		_checkm1_batched_lineage_wf "$checkM_input" "$checkM_dir" "$checkM_args" "$checkm1_batch_size" "$suffix"
+		return
+	fi
+	_checkm1_decide_reps_agreement
+	if [ "$_reps_agree" = true ]
+	then
+		echo "  auto: representatives agree ($_reps_uid_summary) -- using borrowed marker sets."
+		_checkm1_assign_and_finish
+	else
+		echo "  auto: representatives DISAGREE ($_reps_uid_summary) -- this looks like a" \
+			"deep/heterogeneous clade; falling back to full lineage_wf placement for" \
+			"every genome."
+		_checkm1_batched_lineage_wf "$checkM_input" "$checkM_dir" "$checkM_args" "$checkm1_batch_size" "$suffix"
+	fi
+}
+
+# --checkm-marker-set taxon: use CheckM's own named marker set
+#   (`taxonomy_wf <rank> <name>`) instead of a tree-placement set -- the
+#   whole input gets ONE named set, so this is explicitly coarser than
+#   reps/auto (see the plan doc / CLAUDE.md). taxonomy_wf has no placement
+#   step, so it takes $checkM_args_noplace (no --gplace_max_memory). Falls
+#   back to auto if no --checkm-taxon candidate meets
+#   $checkm_taxon_min_genomes in CheckM's own `checkm taxon_list`.
+_checkm1_taxon_workflow () {
+	echo "  Looking up CheckM1 named taxon sets (checkm taxon_list)..."
+	local taxon_list_file="$checkM_dir"/taxon_list.txt
+	checkm taxon_list > "$taxon_list_file" 2>&1
+	local pick
+	pick=$(python3 "$checkm1_marker_sets_tool" pick-taxon \
+		--taxon-list-file "$taxon_list_file" --candidates "$checkm_taxon_arg" \
+		--min-genomes "$checkm_taxon_min_genomes")
+	local pick_rc=$?
+	if [ $pick_rc -ne 0 ]
+	then
+		echo "  No --checkm-taxon candidate ($checkm_taxon_arg) met the" \
+			"--checkm-taxon-min-genomes floor ($checkm_taxon_min_genomes) in CheckM1's" \
+			"own taxon_list. Falling back to auto."
+		checkm_marker_set="auto"
+		_checkm1_auto_body
+		return
+	fi
+	local rank name n_genomes
+	rank=$(echo "$pick" | cut -f1)
+	name=$(echo "$pick" | cut -f2)
+	n_genomes=$(echo "$pick" | cut -f3)
+	echo "  Using named taxon set: $rank $name ($n_genomes genomes in CheckM's 2015 reference)."
+	case "$rank" in
+		class|phylum|domain|life)
+			echo "  WARNING: '$rank $name' is a broad taxon -- a single marker set may" \
+				"not fit every subclade within it (e.g. Rickettsiales within" \
+				"Alphaproteobacteria). --checkm-marker-set reps or auto handles" \
+				"deep/heterogeneous clades better." ;;
+	esac
+
+	local taxon_out="$checkM_dir"/taxon_out
+	if [ -s "$taxon_out"/quality_report.tsv ]
+	then
+		echo "  CheckM1 taxonomy_wf already has a valid report -- resuming past it."
+	else
+		rm -rf "$taxon_out"
+		echo "  Running CheckM1 taxonomy_wf $rank \"$name\"..."
+		checkm taxonomy_wf ${checkM_args_noplace} "$rank" "$name" "$checkM_input" "$taxon_out"
+		_checkm1_check_batch_result $? "$taxon_out" "taxonomy_wf $rank $name"
+	fi
+}
+
+get_stats_with_checkM1 () {
+	echo "############################################################"
+        echo "###### Run CheckM1 (gPlace) to get completeness,     ######"
+        echo "####### contamination and general assembly metrics  #######"
+        echo "############################################################"
+	# CheckM1 1.4.0 + gPlace (replaces the old pplacer placement step) removes
+	#   DIAMOND's unbounded per-block memory spikes entirely, but its own
+	#   --gplace_max_memory is only a soft hint (see calc_gplace_max_memory
+	#   above) -- so, like the pre-CheckM2 script, still batch any real
+	#   placement call to bound how many genomes gPlace ever has to place at
+	#   once. 250 is the only batch size actually verified (prototype test:
+	#   250 genomes / 4 threads / 3G cap -> 8.68GB peak, survived).
+	#   Overridable via $CHECKM1_BATCH_SIZE for testing smaller batches.
+	checkm1_batch_size=${CHECKM1_BATCH_SIZE:-250}
+	checkM_input=$1
+	checkM_dir=$2
+	checkM_type=$3
+	suffix=$4
+
+	checkm_threads=$(calc_checkm1_threads)
+	gplace_cap=$(calc_gplace_max_memory)
+	echo "  Using $checkm_threads thread(s), --gplace_max_memory $gplace_cap for CheckM1" \
+		"(pipeline threads: $threads); marker-set mode: $checkm_marker_set"
+
+	# checkM_args: real placement (lineage_wf -- full, reps, or rescue).
+	# checkM_args_noplace: no --gplace_max_memory -- taxonomy_wf (no placement
+	#   step at all) and analyze (only identifies marker genes against an
+	#   already-built marker file) both reject the flag outright.
+	if [[ $checkM_type == "protien" ]]
+	then
+		checkM_args="-t $checkm_threads -g -x $suffix --tmpdir $TMPDIR --gplace_max_memory $gplace_cap"
+		checkM_args_noplace="-t $checkm_threads -g -x $suffix --tmpdir $TMPDIR"
+	elif [[ $checkM_type == "genome" ]]
+	then
+		checkM_args="-t $checkm_threads -x $suffix --tmpdir $TMPDIR --gplace_max_memory $gplace_cap"
+		checkM_args_noplace="-t $checkm_threads -x $suffix --tmpdir $TMPDIR"
+	else
+		echo "Unknown checkM input type" && exit
+	fi
+
+	# A prior attempt that died mid-way (e.g. the data-root setup failure this
+	#   function's caller guards against, or an OOM kill on one batch) leaves
+	#   $checkM_dir behind with some work already successfully completed.
+	#   Resume rather than wipe -- every helper above re-does its own
+	#   idempotent setup (mkdir -p / ln -sf) and skips any step that already
+	#   has a valid quality_report.tsv, as long as $checkM_input hasn't
+	#   changed between attempts (the caller's contract is that it doesn't).
+	mkdir -p "$checkM_dir"
+	cd "$checkM_dir" || exit
+
+	case "$checkm_marker_set" in
+		lineage)
+			_checkm1_batched_lineage_wf "$checkM_input" "$checkM_dir" "$checkM_args" "$checkm1_batch_size" "$suffix"
+			;;
+		taxon)
+			_checkm1_taxon_workflow
+			;;
+		reps)
+			_checkm1_decide_reps_agreement
+			echo "  --checkm-marker-set reps: proceeding with borrowed marker sets" \
+				"regardless of representative agreement ($_reps_uid_summary)."
+			_checkm1_assign_and_finish
+			;;
+		auto)
+			_checkm1_auto_body
+			;;
+		*)
+			echo "ERROR: unreachable --checkm-marker-set '$checkm_marker_set'" >&2
+			exit 1
+			;;
+	esac
+
+	_checkm1_aggregate_and_check "$checkM_input" "$checkM_dir" "$suffix"
+}
+
+# Aggregate every workflow's quality_report.tsv (lineage_wf's batch_N_out,
+#   reps/auto's analyze_out + any rescue batch_N_out, or taxon_wf's
+#   taxon_out) into the legacy 18-column stats layout that filter_asm_by_stats
+#   consumes (it reads: acc[1], dup[11], completeness[12], contamination[13],
+#   GC[14], Genome-size[16], scaff_N50[18]). Unlike CheckM2, CheckM1's
+#   quality_report.tsv has real marker-copy-number columns ("0".."5+"), so
+#   duplication_ratio is computed, not a placeholder -- same formula the
+#   pre-CheckM2 script used against bin_stats_ext.tsv:
+#   (5+copy*5 + 4copy*4 + 3copy*3 + 2copy*2) / markers.
+#   Columns are matched by HEADER NAME, read fresh from EACH file (not just
+#   the first) -- CheckM 1.4.0 changed bin_stats_ext.tsv to a gzipped
+#   per-line Python-dict-literal format, so quality_report.tsv (stable,
+#   documented) is the only safe source, and different workflows
+#   (lineage_wf/analyze+qa/taxonomy_wf) are not guaranteed to emit identical
+#   column order even though they share the same column names.
+#   A genome can appear in more than one report under reps/auto (its
+#   borrowed-set row in analyze_out, then its real-placement row in a rescue
+#   batch_N_out) -- the glob expands in sorted order and "analyze" sorts
+#   before "batch", so keeping the LAST row seen per Bin Id makes the rescue
+#   row win, exactly the override this is meant to produce.
+_checkm1_aggregate_and_check () {
+	local checkM_input="$1" checkM_dir="$2" suffix="$3"
+
 	echo "acc lineage #markerGenes #genomes_based_on missing 1copy 2copy 3copy 4copy 5+copy duplication_ratio completeness contamination GC GC_std Genome-size #scaffs scaff_N50" \
 		> $wd/assemblies_all.stats.txt
 	awk -F'\t' '
-		NR==1 {
+		FNR==1 {
+			delete col
 			for (i=1; i<=NF; i++) col[$i]=i
 			next
 		}
-		FNR==1 { next }
 		{
 			name=$(col["Bin Id"])
 			lineage=$(col["Marker lineage"]); gsub(/ /,"_",lineage)
@@ -1165,9 +1604,12 @@ get_stats_with_checkM1 () {
 			n50=$(col["N50 (contigs)"])
 			dup = (markers > 0) ? (five*5+four*4+three*3+two*2)/markers : "NA"
 			# acc lineage mark genomes missing 1c 2c 3c 4c 5c dup comp contam GC GCstd size scaffs N50
-			print name,lineage,markers,genomes_based_on,missing,one,two,three,four,five,dup,comp,cont,gc,gc_std,size,nscaf,n50
+			rows[name] = name" "lineage" "markers" "genomes_based_on" "missing" "one" "two" "three" "four" "five" "dup" "comp" "cont" "gc" "gc_std" "size" "nscaf" "n50
 		}
-	' "$checkM_dir"/batch_*_out/quality_report.tsv \
+		END {
+			for (n in rows) print rows[n]
+		}
+	' "$checkM_dir"/*_out/quality_report.tsv \
 		>> $wd/assemblies_all.stats.txt
 
 	# Sanity check: every input assembly must have a stats row. A mismatch means
