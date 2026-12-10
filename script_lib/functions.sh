@@ -23,6 +23,48 @@ safe_percent () {
 	fi
 }
 
+SCO_SET_FAILED () {
+	# Record that a SCO dataset ("strict" or "relaxed") ended up empty.
+	# Usage: SCO_SET_FAILED <set> <reason>
+	local set=${1}
+	local reason=${2}
+	echo -e "\n########################################################"
+	echo "WARNING: SCO_${set} dataset is EMPTY: ${reason}"
+	echo -e "########################################################\n"
+	{
+		echo "reason: ${reason}"
+		date
+	} > $store/SCO_${set}.FAILED
+}
+
+SCO_SET_OK () {
+	# Usage: if SCO_SET_OK <set>; then ...
+	local set=${1}
+	[ ! -f $store/SCO_${set}.FAILED ]
+}
+
+SCO_CHECK_EMPTY () {
+	# Shared policy for an empty SCO dataset. strict failures are tolerated
+	# if relaxed is enabled and still OK (relaxed is a superset of strict);
+	# everything else is fatal, since there's no tree-worthy dataset left.
+	# Usage: SCO_CHECK_EMPTY <set> <reason>
+	local set=${1}
+	local reason=${2}
+
+	if [ "${set}" == "strict" ]
+	then
+		if [ "${relaxed}" != "false" ] && SCO_SET_OK relaxed
+		then
+			SCO_SET_FAILED strict "${reason}"
+			return 1
+		fi
+		BAIL "SCO_strict came up empty (${reason}), and no SCO_relaxed dataset is available to fall back on (relaxed is ${relaxed}). Try raising -m/--min_frac_orthos's effective leniency (lower it), or raising -n/--ani_shortlist (the seed-OG threshold used by ANI_ORTHOFINDER_TO_ALL_SEQS is ani_shortlist/3 taxa with no paralogs). See $store/SCO_strict.FAILED for details."
+	else
+		SCO_SET_FAILED relaxed "${reason}"
+		BAIL "SCO_relaxed came up empty (${reason}). Try raising -m/--min_frac_orthos (fraction of taxa an OG needs to qualify) or -n/--ani_shortlist (the seed-OG threshold used by ANI_ORTHOFINDER_TO_ALL_SEQS is ani_shortlist/3 taxa with no paralogs). See $store/SCO_relaxed.FAILED for details."
+	fi
+}
+
 SET_UP_DIR_STRUCTURE () {
 	echo '
        	###################################################
@@ -775,6 +817,10 @@ ANI_ORTHOFINDER_TO_ALL_SEQS () {
 	local all_prots=$5
 	local threads=$6
     local percent=$(( $(cat $input_list | wc -l) / 10))
+	if [ "$percent" -lt 1 ]
+	then
+		percent=1
+	fi
 	echo "Expanding OrthoFinder OGs to full genome set if found in at least $ANI_shortlist_min_OGs taxa" | tee $run_notes
 	cd $outdir || exit
 
@@ -851,15 +897,27 @@ ANI_ORTHOFINDER_TO_ALL_SEQS () {
 		#    Writes file SCO_$ANI_shortlist_min_OGs which has one OG ID per line
 		echo "#### Filtering OGs for those with seqs from at least $ANI_shortlist_min_OGs taxa with no paralogs ####"
 		python $OG_sco_filter $gene_counts $ANI_shortlist_min_OGs
+		if [ ! -s SCO_$ANI_shortlist_min_OGs ]
+		then
+			BAIL "No seed orthogroups found with at least $ANI_shortlist_min_OGs taxa (no paralogs) among the $ANI_shortlist shortlisted genomes. Try lowering -n/--ani_shortlist (the seed threshold is ani_shortlist/3 taxa), or check that the shortlisted genomes are actually related to each other."
+		fi
 		### Identify orthologs in the full data set from hmms derived
 		###    from SCO_$ANI_shortlist_min_OGs
 		### making progress indicator
 		num_OGs=$(cat SCO_$ANI_shortlist_min_OGs | wc -l)
 		percent=$(( num_OGs / 10))
+		if [ "$percent" -lt 1 ]
+		then
+			percent=1
+		fi
 		### Run HMM search with updataed models form full dataset
 		###
 		cd $OG_alignmentsToHMM
 		percent=$(( num_OGs / 10))
+		if [ "$percent" -lt 1 ]
+		then
+			percent=1
+		fi
 		J=0
 		for I in $(cat SCO_$ANI_shortlist_min_OGs)
 		do
@@ -897,6 +955,10 @@ ANI_ORTHOFINDER_TO_ALL_SEQS () {
 				cp $alignments_TMP/${I}.fa $wd/AlignmentsProts/${I}.faa
 			fi
 		done
+		if [ -z "$(ls -A $wd/AlignmentsProts/ 2>/dev/null)" ]
+		then
+			BAIL "HMM expansion to the full genome set produced zero alignments in $wd/AlignmentsProts/ (seed OGs: $OG_alignmentsToHMM/SCO_$ANI_shortlist_min_OGs). Every seed orthogroup failed the no-paralog HMM search across the full dataset -- try lowering -n/--ani_shortlist or increasing --hmm_reps."
+		fi
 		mkdir $OG_alignmentsToHMM/hmms_final
 		cp $OG_alignmentsToHMM/hmm_round$hmm_reps/hmms/*.hmm $OG_alignmentsToHMM/hmms_final/
 	fi \
@@ -1038,6 +1100,10 @@ REALIGN_ORTHOGROUP_PROTS () {
 	# making progress indicator
 	num_OGs=$(ls "$orthodir"/MultipleSequenceAlignments/OG*.fa | wc -l)
 	percent=$(( num_OGs / 10))
+	if [ "$percent" -lt 1 ]
+	then
+		percent=1
+	fi
 	J=0
 	for i in "$orthodir"/MultipleSequenceAlignments/OG*.fa
 	do
@@ -1164,6 +1230,10 @@ GET_OG_NAMES () {
 	
 	local num_OGs=$(ls "$OG_dir"/OG*.f*a | wc -l)
 	local percent=$(( num_OGs / 10))
+	if [ "$percent" -lt 1 ]
+	then
+		percent=1
+	fi
 	J=0
 	for i in "$OG_dir"/OG*.f*a
 	do
@@ -1205,6 +1275,10 @@ filterbyname_subfunc () {
 	J=0
 	num_OGs=$(ls ${names_dir}/OG* | wc -l)
 	percent=$(( num_OGs / 10))
+	if [ "$percent" -lt 1 ]
+	then
+		percent=1
+	fi
 	for i in $(ls $names_dir)
 	do
 	file=${i##*/}
@@ -1244,6 +1318,10 @@ ALIGN_PROT_n_CDS () {
 	# making progress indicator
 	num_OGs=$(ls "$OG_names"/OG*.names | wc -l)
 	percent=$(( num_OGs / 10))
+	if [ "$percent" -lt 1 ]
+	then
+		percent=1
+	fi
 	J=0
 	for i in "$OG_names"/OG*.names
 	do
@@ -1313,9 +1391,13 @@ TRIM () {
 		cd $wd/ || exit
 		num_OGs=$(ls $alignment_dir/OG* | wc -l) # this is 1+ the real num
 			percent=$(( num_OGs / 10))
+			if [ "$percent" -lt 1 ]
+			then
+				percent=1
+			fi
 			J=0
-		
-		# iterate over alignment dir OG files works in chunks of %thread 
+
+		# iterate over alignment dir OG files works in chunks of %thread
 		#   Need to change it to start next job if there are < $threads trimming operations running
 		for I in $alignment_dir/OG*
 		do
@@ -1409,9 +1491,13 @@ TRIM_selectcols () {
 		cd $wd/ || exit
 		num_OGs=$(ls $alignment_dir/OG* | wc -l) # this is 1+ the real num
 			percent=$(( num_OGs / 10))
+			if [ "$percent" -lt 1 ]
+			then
+				percent=1
+			fi
 			J=0
-		
-		# iterate over alignment dir OG files - works in chunks of #threads 
+
+		# iterate over alignment dir OG files - works in chunks of #threads
 		#  starts next job if there are < $threads trimming operations running
 		for I in $alignment_dir/OG*
 		do
@@ -1521,9 +1607,15 @@ SCO_MIN_ALIGN () {
 	if [[ $min_frac_orthos == $(cat $store/all_input_list | wc -l) ]]
 	then
 		outstring="strict"
+		local sco_set="strict"
 	else
 		outstring=$min_frac_orthos
+		local sco_set="relaxed"
 	fi
+
+	# reset state so a rerun doesn't append onto a stale list or leave a
+	# stale failure flag from a previous attempt
+	rm -f $wd/SCO_$outstring $store/SCO_${sco_set}.FAILED
 
 	if [ "$ANI" = true ]
 	then
@@ -1557,6 +1649,11 @@ SCO_MIN_ALIGN () {
 		python $OG_sco_filter $gene_counts $min_frac_orthos
 		mv SCO_$min_frac_orthos $wd/SCO_$outstring
 	fi
+
+	if [ ! -s $wd/SCO_$outstring ]
+	then
+		SCO_CHECK_EMPTY $sco_set "no orthogroups found with at least $min_frac_orthos taxa represented"
+	fi
 }
 
 
@@ -1589,6 +1686,10 @@ TRIMAL_backtrans () {
 	cd $wd || exit
 	num_OGs=$(ls $prot_alignment/OG*.faa | wc -l) # this is 1+ the real num
 	percent=$(( num_OGs / 10))
+	if [ "$percent" -lt 1 ]
+	then
+		percent=1
+	fi
         J=0
 	for i in $prot_alignment/OG*.faa
 	do
@@ -1700,10 +1801,22 @@ cat_alignments () {
 	# output valiable
 	local SCO_dir=$SCO_list.$alignment_type.align
 	local cat_alignment_file=$output_dir/$(basename $SCO_list.$alignment_type.trm.sco.nm)
-	
+
+	# "SCO_strict" -> strict set; anything else (e.g. "SCO_15") -> relaxed set
+	local sco_set="relaxed"
+	if [ "$(basename $SCO_list)" == "SCO_strict" ]
+	then
+		sco_set="strict"
+	fi
+	if ! SCO_SET_OK $sco_set
+	then
+		echo "Skipping cat_alignments for $(basename $SCO_list): already flagged as failed ($store/SCO_${sco_set}.FAILED)"
+		return 1
+	fi
+
 	cd $wd || exit
 	if [ ! -d $SCO_dir ]
-	then	
+	then
 		mkdir $SCO_dir
 	fi
 	echo "Creating directory with alignments of OGs from $SCO_list"
@@ -1712,11 +1825,13 @@ cat_alignments () {
 	# OGs have no file in $alignment_dir, so copy only the ones that actually exist and
 	# report the count of dropped OGs instead of emitting one "cp: cannot stat" per OG.
 	local n_missing=0
+	local n_copied=0
 	for I in $(cat $SCO_list)
 	do
 		if ls $alignment_dir/${I}.* >/dev/null 2>&1
 		then
 			cp $alignment_dir/${I}.* $SCO_dir/
+			n_copied=$((n_copied+1))
 		else
 			n_missing=$((n_missing+1))
 		fi
@@ -1724,6 +1839,11 @@ cat_alignments () {
 	if [ $n_missing -gt 0 ]
 	then
 		echo "NOTE: $n_missing of $(wc -l < $SCO_list) OGs in $(basename $SCO_list) had no alignment in $(basename $alignment_dir) (trimming emptied them); excluded from the concatenation."
+	fi
+	if [ $n_copied -eq 0 ]
+	then
+		SCO_CHECK_EMPTY $sco_set "all $n_missing OGs in $(basename $SCO_list) were emptied by trimming -- none had an alignment left in $(basename $alignment_dir)"
+		return 1
 	fi
 
 	echo "Concatenating fasta alignments to phylip format"
@@ -1920,6 +2040,10 @@ allGENE_TREEs () {
 	cd $out_dir || exit
 	num_OGs=$(ls $gene_alignment_dir/OG*.fa | wc -l) # this is 1+ the real num
         percent=$(( num_OGs / 10))
+        if [ "$percent" -lt 1 ]
+        then
+                percent=1
+        fi
         J=0
 
 	#set some tree building parameters for CDS vs Prot

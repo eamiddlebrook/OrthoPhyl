@@ -47,6 +47,7 @@ ncbi_dataset.zip
 *.esearch
 sing_build.sh
 sing_build.sh.save*
+sing_build.skinny.sh
 singtest_TMP/
 test_cmds.txt
 *.tmp.tsv

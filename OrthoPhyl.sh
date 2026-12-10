@@ -282,12 +282,15 @@ MAIN_PIPE () {
 				CDS
 			ALIGNMENT_STATS $wd/SCO_${min_frac_orthos}.CDS.align
 		fi
-		cat_alignments \
-			$wd/SCO_strict \
-			$wd/AlignmentsCDS.trm.nm \
-			$wd/AlignmentsConcatenated \
-			CDS
-		ALIGNMENT_STATS $wd/SCO_strict.CDS.align
+		if SCO_SET_OK strict
+		then
+			cat_alignments \
+				$wd/SCO_strict \
+				$wd/AlignmentsCDS.trm.nm \
+				$wd/AlignmentsConcatenated \
+				CDS \
+			&& ALIGNMENT_STATS $wd/SCO_strict.CDS.align
+		fi
 
 		# Build ML Species Treeeeees
 		if [[ " ${tree_method[*]} " =~ " fasttree " ]] || [[ " ${tree_method[*]} " =~ " iqtree " ]] || [[ " ${tree_method[*]} " =~ " raxml " ]]
@@ -295,6 +298,11 @@ MAIN_PIPE () {
 			for I in $wd/AlignmentsConcatenated/*.CDS.*.phy
 			do
 				#ALIGNMENT_STATS $wd/AlignmentsCDS.trm.nm/
+				[ -f "$I" ] || continue
+				if [[ "$(basename $I)" == SCO_strict.* ]] && ! SCO_SET_OK strict
+				then
+					continue
+				fi
 				TREE_BUILD $wd/SpeciesTree/ $I $threads "CDS"
 			done
 
@@ -332,14 +340,22 @@ MAIN_PIPE () {
 			ALIGNMENT_STATS $wd/SCO_${min_frac_orthos}.PROT.align
 		fi
 		ALIGNMENT_STATS $wd/AlignmentsProts.trm.nm
-		cat_alignments \
-			$wd/SCO_strict \
-			$wd/AlignmentsProts.trm.nm \
-			$wd/AlignmentsConcatenated \
-			PROT
-		ALIGNMENT_STATS $wd/SCO_strict.PROT.align
+		if SCO_SET_OK strict
+		then
+			cat_alignments \
+				$wd/SCO_strict \
+				$wd/AlignmentsProts.trm.nm \
+				$wd/AlignmentsConcatenated \
+				PROT \
+			&& ALIGNMENT_STATS $wd/SCO_strict.PROT.align
+		fi
 		for I in $wd/AlignmentsConcatenated/*.PROT.*.phy
 		do
+			[ -f "$I" ] || continue
+			if [[ "$(basename $I)" == SCO_strict.* ]] && ! SCO_SET_OK strict
+			then
+				continue
+			fi
 			TREE_BUILD $wd/SpeciesTree/ $I $threads "PROT"
 		done
 	fi
@@ -364,7 +380,10 @@ MAIN_PIPE () {
 			fi
 
 			# Build ASTRAL tree from SCO_strict
-			astral_GENE2SPECIES_TREE $tree_data $wd/${tree_data}_gene_trees $wd/SCO_strict
+			if SCO_SET_OK strict
+			then
+				astral_GENE2SPECIES_TREE $tree_data $wd/${tree_data}_gene_trees $wd/SCO_strict
+			fi
 		fi
 		if [[ "$TREE_DATA" = "PROT" || "$TREE_DATA" = "BOTH" ]]
 		then
@@ -381,9 +400,12 @@ MAIN_PIPE () {
 			fi
 
 			# Build ASTRAL tree from SCO_strict
-			astral_GENE2SPECIES_TREE $tree_data $wd/${tree_data}_gene_trees $wd/SCO_strict
+			if SCO_SET_OK strict
+			then
+				astral_GENE2SPECIES_TREE $tree_data $wd/${tree_data}_gene_trees $wd/SCO_strict
+			fi
 		fi
-	fi	
+	fi
 	# clean up some files
 	# need to make specific for PROT or CDS run
 	WRAP_UP
@@ -403,6 +425,16 @@ MAIN_PIPE () {
 
 #call pipe modules from script_lib/functions.sh via the MAIN_PIPE function declared above
 MAIN_PIPE
+
+if [ -f $store/SCO_strict.FAILED ]
+then
+	echo "
+######################################################
+WARNING: SCO_strict dataset FAILED -- $(cat $store/SCO_strict.FAILED | tr '\n' ' ')
+Only SCO_relaxed trees were built. See $store/SCO_strict.FAILED for details.
+######################################################
+"
+fi
 
 echo "
 ######################################################
