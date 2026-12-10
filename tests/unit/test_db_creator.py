@@ -613,3 +613,137 @@ class TestCreateDatabaseForRunNesting:
             clade_name="Escherichia", output_dir=out,
         )
         assert db_dir == out / "Escherichia_db"
+
+
+class TestFailedRunsQuarantine:
+    """orthophyl_runs.tsv is a permanent, ever-growing log shared across every
+    wrapper --update call. A clade whose run is permanently broken used to be
+    retried -- and fail -- on every future --update forever. get_failed_clades/
+    append_failed_run/remove_failed_entries quarantine a clade after its first
+    failure so --update stops retrying it (--retry-failed opts back in)."""
+
+    def test_get_failed_clades_missing_file_is_empty(self, db_creator_module, tmp_path):
+        assert db_creator_module.get_failed_clades(tmp_path) == set()
+
+    def test_append_then_get_round_trip(self, db_creator_module, tmp_path):
+        run = {
+            "clade_name": "Broken Taxon",
+            "orthophyl_dir": tmp_path / "broken_run",
+            "clade_taxonomy": "g__BrokenTaxon",
+        }
+        db_creator_module.append_failed_run(tmp_path, run, "boom: missing tree")
+        assert db_creator_module.get_failed_clades(tmp_path) == {"Broken Taxon"}
+
+        failed_file = tmp_path / db_creator_module.FAILED_RUNS_FILENAME
+        lines = failed_file.read_text().splitlines()
+        assert lines[0].startswith("clade_name\t")
+        assert "Broken Taxon" in lines[1]
+        assert "boom: missing tree" in lines[1]
+
+    def test_append_flattens_multiline_error(self, db_creator_module, tmp_path):
+        run = {
+            "clade_name": "Broken",
+            "orthophyl_dir": tmp_path / "broken_run",
+            "clade_taxonomy": "g__Broken",
+        }
+        db_creator_module.append_failed_run(tmp_path, run, "line one\nline two\t\ttabbed")
+        failed_file = tmp_path / db_creator_module.FAILED_RUNS_FILENAME
+        lines = failed_file.read_text().splitlines()
+        assert len(lines) == 2  # header + one entry, no stray newlines mid-row
+        assert "line one line two tabbed" in lines[1]
+
+    def test_second_append_does_not_duplicate_header(self, db_creator_module, tmp_path):
+        run1 = {"clade_name": "A", "orthophyl_dir": tmp_path / "a", "clade_taxonomy": "g__A"}
+        run2 = {"clade_name": "B", "orthophyl_dir": tmp_path / "b", "clade_taxonomy": "g__B"}
+        db_creator_module.append_failed_run(tmp_path, run1, "err a")
+        db_creator_module.append_failed_run(tmp_path, run2, "err b")
+        failed_file = tmp_path / db_creator_module.FAILED_RUNS_FILENAME
+        lines = failed_file.read_text().splitlines()
+        assert lines.count(lines[0]) == 1
+        assert db_creator_module.get_failed_clades(tmp_path) == {"A", "B"}
+
+    def test_remove_failed_entries_drops_only_named_clades(self, db_creator_module, tmp_path):
+        for name in ("A", "B", "C"):
+            db_creator_module.append_failed_run(
+                tmp_path, {"clade_name": name, "orthophyl_dir": tmp_path / name,
+                           "clade_taxonomy": f"g__{name}"}, "err")
+        db_creator_module.remove_failed_entries(tmp_path, {"B"})
+        assert db_creator_module.get_failed_clades(tmp_path) == {"A", "C"}
+
+    def test_remove_failed_entries_noop_when_file_missing(self, db_creator_module, tmp_path):
+        db_creator_module.remove_failed_entries(tmp_path, {"A"})  # must not raise
+        assert not (tmp_path / db_creator_module.FAILED_RUNS_FILENAME).exists()
+
+
+class TestUpdateModeQuarantineEndToEnd:
+    """Drives main() via sys.argv, matching the pattern in
+    test_wrapper_megatree_implication.py, to verify the quarantine actually
+    changes --update's behavior across repeated calls."""
+
+    def _write_tsv(self, path, rows):
+        with open(path, "w") as f:
+            for row in rows:
+                f.write("\t".join(row) + "\n")
+
+    def test_broken_entry_quarantined_then_skipped_on_next_update(
+            self, db_creator_module, orthophyl_run_skeleton, tmp_path, monkeypatch, caplog):
+        good_run = orthophyl_run_skeleton(n_genomes=3)
+        broken_run = tmp_path / "broken_run"  # never created -> FileNotFoundError
+        out = tmp_path / "databases"
+        tsv = tmp_path / "orthophyl_runs.tsv"
+        self._write_tsv(tsv, [
+            ("GoodTaxon", str(good_run), "g__GoodTaxon"),
+            ("BrokenTaxon", str(broken_run), "g__BrokenTaxon"),
+        ])
+
+        argv = ["OP_database_tool.py", "--input", str(tsv),
+                "--output-dir", str(out), "--update"]
+        monkeypatch.setattr(db_creator_module.sys, "argv", argv)
+        rc1 = db_creator_module.main()
+
+        # First call: BrokenTaxon fails for the first time -> nonzero exit,
+        # but GoodTaxon's own database is created, and BrokenTaxon is now
+        # quarantined.
+        assert rc1 == 1
+        assert (out / "GoodTaxon_db" / "database_config.json").exists()
+        assert db_creator_module.get_failed_clades(out) == {"BrokenTaxon"}
+
+        # Second call with the SAME tsv (as the wrapper would re-issue after
+        # appending future rows): BrokenTaxon must not be retried/fail again.
+        caplog.clear()
+        rc2 = db_creator_module.main()
+        assert rc2 == 0
+        assert "Skipping 1 quarantined" in caplog.text
+
+    def test_retry_failed_reattempts_and_clears_quarantine_on_success(
+            self, db_creator_module, orthophyl_run_skeleton, tmp_path, monkeypatch):
+        run = orthophyl_run_skeleton(n_genomes=3)
+        out = tmp_path / "databases"
+        tsv = tmp_path / "orthophyl_runs.tsv"
+        self._write_tsv(tsv, [("FixedTaxon", str(run), "g__FixedTaxon")])
+
+        # Pre-seed the quarantine as if a prior run had failed for this clade.
+        out.mkdir(parents=True)
+        db_creator_module.append_failed_run(
+            out, {"clade_name": "FixedTaxon", "orthophyl_dir": run,
+                  "clade_taxonomy": "g__FixedTaxon"}, "previously broken")
+        assert db_creator_module.get_failed_clades(out) == {"FixedTaxon"}
+
+        argv = ["OP_database_tool.py", "--input", str(tsv), "--output-dir", str(out),
+                "--update", "--retry-failed"]
+        monkeypatch.setattr(db_creator_module.sys, "argv", argv)
+        rc = db_creator_module.main()
+
+        assert rc == 0
+        assert (out / "FixedTaxon_db" / "database_config.json").exists()
+        assert db_creator_module.get_failed_clades(out) == set()
+
+    def test_retry_failed_without_update_rejected(
+            self, db_creator_module, tmp_path, monkeypatch):
+        tsv = tmp_path / "orthophyl_runs.tsv"
+        self._write_tsv(tsv, [("X", str(tmp_path / "x"), "g__X")])
+        argv = ["OP_database_tool.py", "--input", str(tsv),
+                "--output-dir", str(tmp_path / "databases"), "--retry-failed"]
+        monkeypatch.setattr(db_creator_module.sys, "argv", argv)
+        with pytest.raises(SystemExit):
+            db_creator_module.main()

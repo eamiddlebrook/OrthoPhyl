@@ -578,7 +578,8 @@ class PipelineWrapper:
             'phases': {},
             'summary': {},
             'successes': [],
-            'failures': []
+            'failures': [],
+            'warnings': []
         }
 
     @staticmethod
@@ -3409,7 +3410,24 @@ class PipelineWrapper:
             raise RuntimeError(error_msg)
         
         logger.info(f"  ✓ OrthoPhyl complete for {taxon_name}")
-        
+
+        # SCO_strict can fail non-fatally (OrthoPhyl.sh falls back to
+        # SCO_relaxed and still exits 0) -- surface that in the wrapper log
+        # and pipeline_status instead of letting it pass silently.
+        sco_strict_failed = output_dir / "SCO_strict.FAILED"
+        if sco_strict_failed.exists():
+            reason = sco_strict_failed.read_text().strip()
+            warning_msg = (
+                f"SCO_strict dataset failed for {taxon_name}, only "
+                f"SCO_relaxed trees were built ({reason})"
+            )
+            logger.warning(f"  ⚠ {warning_msg}")
+            self.pipeline_status['warnings'].append({
+                'type': 'orthophyl_sco_strict_failed',
+                'taxon': taxon_name,
+                'warning': warning_msg,
+            })
+
         # Verify queries are in tree
         tree_file = self._locate_species_tree(output_dir)
         if tree_file.exists():
@@ -3580,8 +3598,32 @@ class PipelineWrapper:
                 result = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, text=True)
         
         if result.returncode != 0:
-            raise RuntimeError(f"Database creation failed for {taxon_name}. Check log: {log_file}")
-        
+            # OP_database_tool.py's --update mode processes every not-yet-
+            # registered row in orthophyl_runs.tsv, not just the one just
+            # appended above -- that TSV is a permanent, ever-growing log
+            # shared across every wrapper invocation. It catches each row's
+            # failure individually and keeps going, but still exits 1 if ANY
+            # row failed (e.g. a stale row from an old, never-cleaned-up
+            # failed OrthoPhyl run whose output dir never got a tree). A
+            # nonzero exit here does NOT mean THIS taxon's entry failed, so
+            # check for that specifically before treating it as a failure --
+            # otherwise one permanently-broken old row fails every future
+            # run's database step forever, even on a run that fully succeeded.
+            # Must match OP_database_tool.py's clade_name.replace(' ', '_')
+            # .replace('/', '_') exactly -- see _create_taxon_database's
+            # identical comment.
+            safe_name = taxon_name.replace(' ', '_').replace('/', '_')
+            own_config = self.database_dir / f"{safe_name}_db" / "database_config.json"
+            if own_config.exists():
+                logger.warning(
+                    f"  ⚠ Database build reported failures for other (likely "
+                    f"stale) entries in orthophyl_runs.tsv, but {taxon_name}'s "
+                    f"own database was created successfully. Check log: "
+                    f"{log_file}")
+            else:
+                raise RuntimeError(
+                    f"Database creation failed for {taxon_name}. Check log: {log_file}")
+
         logger.info(f"  ✓ Database created: {taxon_name}_db")
     
     def _phase_aggregation(self):

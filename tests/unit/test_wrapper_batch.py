@@ -616,3 +616,65 @@ class TestCreateDatabaseEntryLogFile:
         assert len(logs) == 1
         assert "/" not in logs[0].name.removeprefix("database_").removesuffix(".log")
         assert logs[0].parent == w.logs_dir
+
+
+class TestCreateDatabaseEntryStaleTsvRowDoesNotFailCurrentRun:
+    """OP_database_tool.py's --update mode reprocesses every not-yet-registered
+    row in the shared, ever-growing orthophyl_runs.tsv, not just the row just
+    appended for this run -- and exits 1 if ANY row failed, even one left over
+    from an old, never-cleaned-up failed OrthoPhyl run. _create_database_entry
+    must not treat that as ITS failure as long as this taxon's own database
+    directory was actually created."""
+
+    def test_nonzero_exit_with_own_db_created_does_not_raise(
+            self, Wrapper, tmp_path, monkeypatch, wrapper_module):
+        w = _make_wrapper(Wrapper, tmp_path, tmp_path / "db")
+        w.logs_dir.mkdir(parents=True, exist_ok=True)
+        w.database_dir.mkdir(parents=True, exist_ok=True)
+
+        def fake_run(cmd, *args, **kwargs):
+            # Simulate OP_database_tool.py: this taxon's own DB gets created
+            # successfully, but the subprocess still exits 1 because some
+            # other (stale) row in orthophyl_runs.tsv failed.
+            db_dir = w.database_dir / "Good_Taxon_db"
+            db_dir.mkdir(parents=True, exist_ok=True)
+            (db_dir / "database_config.json").write_text(
+                json.dumps({"clade_name": "Good Taxon"}))
+
+            class FakeCompleted:
+                returncode = 1
+                stdout = ""
+                stderr = ""
+            return FakeCompleted()
+
+        monkeypatch.setattr(wrapper_module.subprocess, "run", fake_run)
+
+        w._create_database_entry(
+            taxon_name="Good Taxon",
+            orthophyl_output=tmp_path / "op_out",
+            taxonomy="g__GoodTaxon",
+        )
+        # No exception raised -- this run's own entry succeeded despite the
+        # nonzero exit code caused by an unrelated stale TSV row.
+
+    def test_nonzero_exit_without_own_db_created_still_raises(
+            self, Wrapper, tmp_path, monkeypatch, wrapper_module):
+        w = _make_wrapper(Wrapper, tmp_path, tmp_path / "db")
+        w.logs_dir.mkdir(parents=True, exist_ok=True)
+        w.database_dir.mkdir(parents=True, exist_ok=True)
+
+        def fake_run(cmd, *args, **kwargs):
+            class FakeCompleted:
+                returncode = 1
+                stdout = ""
+                stderr = ""
+            return FakeCompleted()
+
+        monkeypatch.setattr(wrapper_module.subprocess, "run", fake_run)
+
+        with pytest.raises(RuntimeError, match="Database creation failed"):
+            w._create_database_entry(
+                taxon_name="Bad Taxon",
+                orthophyl_output=tmp_path / "op_out",
+                taxonomy="g__BadTaxon",
+            )

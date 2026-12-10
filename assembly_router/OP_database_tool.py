@@ -18,12 +18,19 @@ Usage:
         --input orthophyl_runs.tsv \
         --output-dir taxonomy_databases/
     
-    # Update with new entries (skips existing)
+    # Update with new entries (skips existing, and skips anything already
+    # quarantined in orthophyl_runs.failed.tsv from a previous failed attempt)
     python OP_database_tool.py \
         --input orthophyl_runs.tsv \
         --output-dir taxonomy_databases/ \
         --update
-    
+
+    # Retry quarantined entries too (e.g. after fixing a broken OrthoPhyl run)
+    python OP_database_tool.py \
+        --input orthophyl_runs.tsv \
+        --output-dir taxonomy_databases/ \
+        --update --retry-failed
+
     # Force rebuild all
     python OP_database_tool.py \
         --input orthophyl_runs.tsv \
@@ -752,10 +759,89 @@ def create_database_for_run(
     return db_dir
 
 
+FAILED_RUNS_FILENAME = "orthophyl_runs.failed.tsv"
+
+
+def get_failed_clades(output_dir: Path) -> Set[str]:
+    """Clade names already quarantined in orthophyl_runs.failed.tsv.
+
+    orthophyl_runs.tsv (the --input for --update) is a permanent, ever-
+    growing log shared across every wrapper invocation; without this, a
+    clade whose OrthoPhyl run is permanently broken (e.g. an old run
+    missing its tree) would be retried -- and fail -- on every future
+    --update call forever. Once a clade fails here once it's quarantined
+    (see append_failed_run) and this set lets callers skip it next time.
+
+    Read defensively like get_existing_databases -- a missing or malformed
+    file just yields an empty set rather than crashing --update.
+    """
+    failed_file = Path(output_dir) / FAILED_RUNS_FILENAME
+    names = set()
+    if not failed_file.exists():
+        return names
+    with open(failed_file, 'r') as f:
+        for line_num, line in enumerate(f, 1):
+            if line.startswith('#') or not line.strip():
+                continue
+            if line_num == 1 and 'clade' in line.lower():
+                continue
+            name = line.split('\t', 1)[0].strip()
+            if name:
+                names.add(name)
+    return names
+
+
+def append_failed_run(output_dir: Path, run: Dict, error: str) -> None:
+    """Quarantine a run that just failed to build, so get_failed_clades
+    skips it on the next --update instead of retrying (and failing) forever.
+
+    orthophyl_dir is stored relative to output_dir, mirroring the wrapper's
+    orthophyl_runs.tsv convention, so this file survives a different bind-
+    mount mapping than at write time. error is flattened to one line (TSV
+    here has no quoting/escaping) and truncated -- this file is a pointer
+    for investigation, not a full log; the wrapper's own per-taxon
+    database_<name>.log (or this script's own stderr, for direct CLI use)
+    has the full output.
+    """
+    failed_file = Path(output_dir) / FAILED_RUNS_FILENAME
+    orthophyl_dir = Path(run['orthophyl_dir']).resolve()
+    try:
+        rel_dir = os.path.relpath(orthophyl_dir, Path(output_dir).resolve())
+    except ValueError:
+        # No common path (e.g. different drive on Windows) -- absolute fallback.
+        rel_dir = str(orthophyl_dir)
+    flat_error = ' '.join(str(error).split())[:500]
+    is_new = not failed_file.exists()
+    with open(failed_file, 'a') as f:
+        if is_new:
+            f.write("clade_name\torthophyl_dir\tclade_taxonomy\terror\ttimestamp\n")
+        f.write(f"{run['clade_name']}\t{rel_dir}\t{run['clade_taxonomy']}\t"
+                f"{flat_error}\t{datetime.now().isoformat()}\n")
+
+
+def remove_failed_entries(output_dir: Path, clade_names: Set[str]) -> None:
+    """Drop clade_names out of orthophyl_runs.failed.tsv -- a retry just
+    succeeded (--force or --retry-failed), so the quarantine no longer
+    applies. No-op if the file doesn't exist or none of clade_names appear.
+    """
+    failed_file = Path(output_dir) / FAILED_RUNS_FILENAME
+    if not clade_names or not failed_file.exists():
+        return
+    with open(failed_file, 'r') as f:
+        lines = f.readlines()
+    kept = [
+        line for line in lines
+        if line.split('\t', 1)[0].strip() not in clade_names
+    ]
+    if len(kept) != len(lines):
+        with open(failed_file, 'w') as f:
+            f.writelines(kept)
+
+
 def get_existing_databases(output_dir: Path) -> Set[str]:
     """
     Get set of clade names for existing databases.
-    
+
     Returns:
         Set of clade names
     """
@@ -1302,6 +1388,13 @@ Input Format (TSV):
         action='store_true',
         help='Force rebuild all databases (overwrite existing)'
     )
+    parser.add_argument(
+        '--retry-failed',
+        action='store_true',
+        help=f'With --update, also retry clades quarantined in '
+             f'{FAILED_RUNS_FILENAME} from a previous failed attempt '
+             f'(normally skipped automatically after their first failure).'
+    )
 
     # Register a single clade without a TSV (used for megatree subclade DBs).
     parser.add_argument(
@@ -1429,6 +1522,8 @@ Input Format (TSV):
 
     if args.update and args.force:
         parser.error("Cannot use --update and --force together")
+    if args.retry_failed and not args.update:
+        parser.error("--retry-failed only applies with --update")
     if not args.input and not args.single_clade:
         parser.error("Provide either --input <tsv> or --single-clade NAME TAX DIR")
     if args.register_only and not args.is_subclade:
@@ -1497,6 +1592,7 @@ Input Format (TSV):
     
     # Get existing databases if in update mode
     existing_clades = set()
+    failed_clades = set()
     if args.update:
         existing_clades = get_existing_databases(output_dir)
         if existing_clades:
@@ -1504,18 +1600,26 @@ Input Format (TSV):
             for clade in sorted(existing_clades):
                 logger.info(f"  - {clade}")
             logger.info("")
-    
+        if not args.retry_failed:
+            failed_clades = get_failed_clades(output_dir)
+            if failed_clades:
+                logger.info(f"Found {len(failed_clades)} quarantined (previously "
+                            f"failed) databases -- pass --retry-failed to retry:")
+                for clade in sorted(failed_clades):
+                    logger.info(f"  - {clade}")
+                logger.info("")
+
     # Parse input
     try:
         runs = parse_input_table(Path(args.input))
     except Exception as e:
         logger.error(f"Failed to parse input: {e}")
         return 1
-    
+
     if not runs:
         logger.error("No valid entries in input")
         return 1
-    
+
     # Filter if in update mode
     if args.update:
         original_count = len(runs)
@@ -1523,6 +1627,17 @@ Input Format (TSV):
         skipped = original_count - len(runs)
         if skipped > 0:
             logger.info(f"Skipping {skipped} existing databases")
+
+        if failed_clades:
+            before_quarantine_filter = len(runs)
+            runs = [r for r in runs if r['clade_name'] not in failed_clades]
+            skipped_failed = before_quarantine_filter - len(runs)
+            if skipped_failed > 0:
+                logger.warning(
+                    f"Skipping {skipped_failed} quarantined (previously failed) "
+                    f"database(s); see {FAILED_RUNS_FILENAME} or re-run with "
+                    f"--retry-failed to retry them.")
+
         if not runs:
             logger.info("No new databases to create")
             # Still update index
@@ -1566,13 +1681,18 @@ Input Format (TSV):
                 'n_genomes': config['n_genomes'],
                 'taxonomy_source': config.get('taxonomy_source', 'ncbi'),
             })
-            
+            # A clean success for a clade that was previously quarantined
+            # (--retry-failed, or --force) means the quarantine no longer
+            # applies.
+            remove_failed_entries(output_dir, {run['clade_name']})
+
         except FileExistsError:
             skipped.append(run['clade_name'])
             logger.info("")
         except Exception as e:
             logger.error(f"✗ Failed: {e}")
             failed.append(run['clade_name'])
+            append_failed_run(output_dir, run, str(e))
             logger.info("")
     
     # In update mode, also load existing databases for index (skip any
