@@ -649,13 +649,17 @@ class MultiDatabaseRouter:
         # Step 1: Download related genomes. gather_filter_asms.sh (CheckM2 QC)
         # only understands bacterial GC[AF] assemblies, so a viral query is
         # steered toward utils/gather_viral_annots.py / the Python wrapper's
-        # --taxon path (NCBI `datasets ... virus genome taxon`) instead.
+        # --taxon path (NCBI Assembly DB: `datasets ... genome taxon
+        # ... --annotated` -- real GC[AF] assemblies, not the NCBI Virus
+        # `virus genome taxon` nucleotide-record endpoint) instead.
         if is_viral:
             gather_cmd = (
                 f"# Step 1: Download NCBI's existing CDS+protein annotations for a viral taxon\n"
                 f"# gather_filter_asms.sh is bacteria-only (CheckM2 + GC[AF] assemblies);\n"
                 f"# this query resolved to a viral taxonomy (d__Viruses), so use the viral\n"
-                f"# downloader instead -- or, simpler, let the Python wrapper do all of this:\n"
+                f"# downloader instead (pulls real GC[AF] assemblies from NCBI's Assembly DB,\n"
+                f"# not raw NCBI Virus nucleotide records) -- or, simpler, let the Python\n"
+                f"# wrapper do all of this:\n"
                 f"#   python orthophyl_pipeline_wrapper.py --taxon \"{download_value}\" \\\n"
                 f"#       --database-dir <database_dir> --output-dir {orthophyl_input_dir}\n"
                 f"python utils/gather_viral_annots.py \\\n"

@@ -869,8 +869,9 @@ class TestTaxonUpdateMode:
 
 
 class TestTaxonUpdateModeViral:
-    """A DB with annotator=='viral' updates via NCBI Virus re-download + -a,
-    not TaxonAssemblyGatherer.query_ncbi()'s bacteria assembly_summary.txt."""
+    """A DB with annotator=='viral' updates via an NCBI Assembly-DB
+    re-download + -a, not TaxonAssemblyGatherer.query_ncbi()'s bacteria
+    assembly_summary.txt."""
 
     def _existing_viral_db(self, database_dir, genome_ids):
         clade = "Norovirus"
@@ -907,8 +908,8 @@ class TestTaxonUpdateModeViral:
         w = _make_taxon_wrapper(
             Wrapper, tmp_path, fake_database_dir,
             taxon="Norovirus", update_existing=True, dry_run=False)
-        existing_db = self._existing_viral_db(w.database_dir, ["ISOLATE_A"])
-        self._fake_download(w, monkeypatch, ["ISOLATE_A", "ISOLATE_B"])
+        existing_db = self._existing_viral_db(w.database_dir, ["GCF_000000001.1"])
+        self._fake_download(w, monkeypatch, ["GCF_000000001.1", "GCF_000000002.1"])
 
         import sys as _sys
         fake_cls = _sys.modules['taxon_assembly_gatherer'].TaxonAssemblyGatherer
@@ -927,12 +928,12 @@ class TestTaxonUpdateModeViral:
         assert releaf_calls[0]["input_genomes"] is None
         assert releaf_calls[0]["annotation_dirs"] is not None
         new_nucl_dir, new_prot_dir = releaf_calls[0]["annotation_dirs"]
-        assert {p.stem for p in new_nucl_dir.glob("*.fna")} == {"ISOLATE_B"}
-        assert {p.stem for p in new_prot_dir.glob("*.faa")} == {"ISOLATE_B"}
+        assert {p.stem for p in new_nucl_dir.glob("*.fna")} == {"GCF_000000002.1"}
+        assert {p.stem for p in new_prot_dir.glob("*.faa")} == {"GCF_000000002.1"}
 
         config = json.loads(
             (existing_db["db_dir"] / "database_config.json").read_text())
-        assert sorted(config["assembly_accessions"]) == ["ISOLATE_A", "ISOLATE_B"]
+        assert sorted(config["assembly_accessions"]) == ["GCF_000000001.1", "GCF_000000002.1"]
 
     def test_viral_update_up_to_date_short_circuits(
         self, Wrapper, tmp_path, fake_database_dir, fake_gatherer_class, monkeypatch
@@ -941,8 +942,9 @@ class TestTaxonUpdateModeViral:
         w = _make_taxon_wrapper(
             Wrapper, tmp_path, fake_database_dir,
             taxon="Norovirus", update_existing=True, dry_run=False)
-        existing_db = self._existing_viral_db(w.database_dir, ["ISOLATE_A", "ISOLATE_B"])
-        self._fake_download(w, monkeypatch, ["ISOLATE_A", "ISOLATE_B"])
+        existing_db = self._existing_viral_db(
+            w.database_dir, ["GCF_000000001.1", "GCF_000000002.1"])
+        self._fake_download(w, monkeypatch, ["GCF_000000001.1", "GCF_000000002.1"])
 
         monkeypatch.setattr(
             w, "_run_releaf",
@@ -953,7 +955,7 @@ class TestTaxonUpdateModeViral:
         assert rc == 0
         config = json.loads(
             (existing_db["db_dir"] / "database_config.json").read_text())
-        assert sorted(config["assembly_accessions"]) == ["ISOLATE_A", "ISOLATE_B"]
+        assert sorted(config["assembly_accessions"]) == ["GCF_000000001.1", "GCF_000000002.1"]
 
     def test_viral_update_dry_run_skips_download(
         self, Wrapper, tmp_path, fake_database_dir, fake_gatherer_class, monkeypatch
@@ -961,7 +963,7 @@ class TestTaxonUpdateModeViral:
         w = _make_taxon_wrapper(
             Wrapper, tmp_path, fake_database_dir,
             taxon="Norovirus", update_existing=True, dry_run=True)
-        existing_db = self._existing_viral_db(w.database_dir, ["ISOLATE_A"])
+        existing_db = self._existing_viral_db(w.database_dir, ["GCF_000000001.1"])
         w.output_dir.mkdir(parents=True, exist_ok=True)
 
         monkeypatch.setattr(
@@ -970,6 +972,26 @@ class TestTaxonUpdateModeViral:
 
         rc = w._run_taxon_update_mode(existing_db)
         assert rc == 0
+
+    def test_legacy_isolate_scheme_db_rejected(
+        self, Wrapper, tmp_path, fake_database_dir, fake_gatherer_class, monkeypatch
+    ):
+        """A DB built under the old NCBI-Virus/isolate-grouping scheme has
+        non-GC[AF]_ assembly_accessions; updating it against a fresh
+        Assembly-DB download must fail fast rather than treat every existing
+        genome as new."""
+        w = _make_taxon_wrapper(
+            Wrapper, tmp_path, fake_database_dir,
+            taxon="Norovirus", update_existing=True, dry_run=False)
+        existing_db = self._existing_viral_db(w.database_dir, ["ISOLATE_A", "ISOLATE_B"])
+        self._fake_download(w, monkeypatch, ["GCF_000000001.1"])
+
+        monkeypatch.setattr(
+            w, "_run_releaf",
+            lambda **k: pytest.fail("must fail before ever reaching ReLeaf"))
+
+        with pytest.raises(RuntimeError, match="--force"):
+            w._run_taxon_update_mode(existing_db)
 
 
 class TestGathererInterfaceContract:

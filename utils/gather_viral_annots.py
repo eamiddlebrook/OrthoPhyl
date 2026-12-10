@@ -1,48 +1,53 @@
 #!/usr/bin/env python3
 """Fetch NCBI's existing CDS+protein annotations for a viral taxon.
 
-Unlike `gather_filter_asms.sh` (built around GC[AF] assembly accessions,
-rehydration, and CheckM2), viral taxa are fetched through NCBI's separate
-"virus genome" `datasets` endpoint, which returns pooled `cds.fna` /
-`protein.faa` / `annotation_report.jsonl` / `data_report.jsonl` files -- not
-per-genome assemblies. This script splits that pooled package back into
-per-genome `<id>.fna` (CDS nucleotide) / `<id>.faa` (protein) pairs suitable
-for OrthoPhyl.sh's/ReLeaf.sh's `-a trans_dir,prots_dir` input, so the
-expensive VADR/VIGOR4 annotation path (see `python_scripts/viral_annotate.py`)
-only ever runs on user-supplied query genomes, never on all of NCBI.
+Pulls from NCBI's **Assembly database** -- the same resource bacterial
+genomes come from -- via `datasets ... genome taxon ... --annotated
+--include cds,protein`, not NCBI Virus's `virus genome taxon` endpoint.
+NCBI Virus is a nucleotide-*record* resource: it pools in every submitted
+GenBank/RefSeq sequence under a taxon, including partial/single-gene
+surveillance sequences that were never assembled as a genome, so it can
+return 100x+ more "genomes" than the taxon actually has real assemblies
+(confirmed against a real family: 36,586 NCBI Virus records vs 843
+Assembly-DB entries, only 195 of them annotated). The Assembly endpoint
+gives exactly the GenBank/RefSeq assemblies a user sees in NCBI's taxonomy
+browser genome count.
 
-Key format facts this module's logic depends on, confirmed against real
-`datasets download virus genome taxon ... --include cds,protein,annotation`
-output (not guessed -- see the session notes for the exact commands run):
+This script splits a `datasets download genome taxon` package -- one
+`<accession>/cds_from_genomic.fna` + `<accession>/protein.faa` pair per
+assembly, already bundled together -- into `annots_nucls/<accession>.fna` +
+`annots_prots/<accession>.faa` pairs suitable for OrthoPhyl.sh's/
+ReLeaf.sh's `-a trans_dir,prots_dir` input, so the expensive VADR/VIGOR4
+annotation path (see `python_scripts/viral_annotate.py`) only ever runs on
+user-supplied query genomes, never on all of NCBI.
 
-- `cds.fna` / `protein.faa` are keyed by a `seqId` token
-  (e.g. ``PV275052.1:5-5104``) that appears as the first whitespace-delimited
-  word after '>'. These files pool EVERY genome in the taxon together.
-- `annotation_report.jsonl` has one line per nucleotide accession, with
-  ``genes[].cds[]`` entries carrying the ``nucleotide.seqId``/``protein.seqId``
-  pair that maps a CDS's feature range back into `cds.fna`/`protein.faa`.
-  A CDS whose product is itself a polyprotein additionally lists its
-  cleavage products under a nested ``maturePeptide`` key -- those are
-  sub-ranges of the already-captured full CDS/protein pair, not separate
-  genes, and are deliberately NOT extracted here.
-- `data_report.jsonl` has one line per nucleotide accession too, with
-  ``isolate.name`` and (for segmented viruses only) a top-level ``segment``
-  field. Confirmed against a real segmented genome (Lassa mammarenavirus,
-  segments "L"/"S"): both segment accessions shared one `isolate.name` and
-  had NO common BioSample field (virus genome packages carry no BioSample at
-  all) -- so `isolate.name` is the only cross-accession grouping key NCBI
-  gives us for multi-segment genomes. Falls back to the record's own
-  accession (always unique) when no isolate name is present.
-- **`cds.fna` gives the literal genomic-strand span for a CDS feature and
-  does NOT reverse-complement minus-strand ORFs.** Confirmed against a real
-  ambisense arenavirus (Lassa virus S segment): GPC translates forward, but
-  NP -- on the same accession, same coordinate convention (``begin<end``
-  either way) -- only translates correctly on the reverse complement.
-  Neither `annotation_report.jsonl` nor `data_report.jsonl` carries an
-  explicit strand field for a CDS, so orientation can't be read off
-  metadata; `resolve_cds_strand` instead translates both orientations and
-  keeps whichever one actually matches the paired `protein.faa` sequence
-  (which NCBI _does_ give correctly oriented).
+Key format facts this module's logic depends on, confirmed against a real
+`datasets download genome taxon ... --annotated --include cds,protein`
+package (not guessed):
+
+- Each matching assembly gets its own subdirectory named exactly by its
+  accession (e.g. ``GCF_004285195.1/``), containing `cds_from_genomic.fna`
+  and `protein.faa` already correctly spliced/oriented by NCBI's own
+  annotation pipeline (RefSeq/PGAP or GenBank-submitter annotation) -- unlike
+  NCBI Virus's pooled `cds.fna`, there is no strand/frame guessing needed
+  here; a segmented virus's segments arrive as multiple contigs/sequences
+  within ONE assembly directory, so there's no isolate-name cross-accession
+  grouping to do either.
+- `cds_from_genomic.fna` headers carry the matching protein's accession as
+  ``[protein_id=...]``, e.g.
+  ``>lcl|NC_075369.1_cds_YP_010790221.1_1 [locus_tag=...]
+  [protein_id=YP_010790221.1] ...`` -- this is the join key back to
+  `protein.faa`, whose headers are keyed by that same protein accession
+  (``>YP_010790221.1 ...``). A CDS with no `protein_id` (e.g. a pseudogene)
+  has no protein product and is skipped.
+- The package's `assembly_data_report.jsonl` carries one record per
+  assembly, keyed by top-level ``accession``, with real BioSample metadata
+  (``assemblyInfo.biosample.accession/geoLocName/collectedBy/latLon/owner``)
+  and ``assemblyInfo.submitter`` -- richer than NCBI Virus's packages, which
+  carry no BioSample at all.
+- A genome-taxon query can return both halves of a RefSeq/GenBank assembly
+  pair (each lists the other under ``assemblyInfo.pairedAssembly.accession``);
+  `dedupe_paired_assemblies` keeps the RefSeq (GCF_) copy.
 """
 
 import argparse
@@ -56,17 +61,7 @@ from pathlib import Path
 
 STOP_CODONS = {"TAA", "TAG", "TGA"}
 _UNSAFE_CHARS = re.compile(r"[^A-Za-z0-9_.-]")
-
-# Standard genetic code (NCBI translation table 1) -- sufficient for the
-# orientation-matching heuristic in resolve_cds_strand, which only needs an
-# approximate match score against the real (correctly-oriented) protein.
-_BASES = "TCAG"
-_AAS = "FFLLSSSSYY**CC*WLLLLPPPPHHQQRRRRIIIMTTTTNNKKSSRRVVVVAAAADDEEGGGG"
-CODON_TABLE = {}
-for i, b1 in enumerate(_BASES):
-    for j, b2 in enumerate(_BASES):
-        for k, b3 in enumerate(_BASES):
-            CODON_TABLE[b1 + b2 + b3] = _AAS[i * 16 + j * 4 + k]
+_PROTEIN_ID_RE = re.compile(r"\[protein_id=([^\]]+)\]")
 
 
 # --------------------------------------------------------------------------- #
@@ -92,8 +87,8 @@ def load_fasta(path):
     """Parse a multi-FASTA into ``{seqid: (header, sequence)}``.
 
     ``seqid`` is the token up to the first whitespace after '>' -- matches
-    how `datasets`' cds.fna/protein.faa key each record
-    (e.g. ``"PV275052.1:5-5104"``).
+    how `datasets`' per-assembly cds_from_genomic.fna/protein.faa key each
+    record.
     """
     records = {}
     seqid = None
@@ -115,124 +110,76 @@ def load_fasta(path):
     return records
 
 
-def genome_group_key(data_report_rec):
-    """Return the cross-accession grouping key for one data_report record.
-
-    See the module docstring: isolate name when present, else the record's
-    own (always-unique) accession.
-    """
-    isolate = (data_report_rec.get("isolate") or {}).get("name", "") or ""
-    isolate = isolate.strip()
-    if isolate:
-        return isolate
-    return data_report_rec["accession"]
-
-
 def sanitize_genome_id(raw):
-    """Turn a free-text isolate name/accession into a safe filename stem."""
+    """Turn an accession (or any free text) into a safe filename stem."""
     safe = _UNSAFE_CHARS.sub("_", raw.strip())
     safe = safe.strip("_.")
     return safe or "unnamed"
 
 
-def dedupe_prefer_refseq(data_report_recs):
-    """Collapse exact-duplicate sequences, keeping the RefSeq copy.
+def load_assembly_report(data_dir):
+    """Parse a downloaded package's `assembly_data_report.jsonl` into
+    ``{accession: record}``."""
+    path = Path(data_dir) / "assembly_data_report.jsonl"
+    recs = parse_jsonlines(path.read_text())
+    return {r["accession"]: r for r in recs if r.get("accession")}
 
-    Virus genome packages have no assembly-accession pairing like bacterial
-    GCF_/GCA_, so duplicate detection instead uses NCBI's own
-    ``nucleotide.sequenceHash`` (identical sequence => identical hash). When
-    both a RefSeq and a GenBank record share a hash, the RefSeq one is kept;
-    otherwise the first one seen wins. Preserves input order.
+
+def dedupe_paired_assemblies(records_by_accession):
+    """Drop the GenBank half of a RefSeq/GenBank assembly pair, keeping the
+    RefSeq (GCF_) copy when both are present in the query results.
+
+    Each half lists the other under ``assemblyInfo.pairedAssembly.accession``.
+    Returns a new ``{accession: record}`` dict.
     """
-    seen_hash_idx = {}
-    kept = []
-    for rec in data_report_recs:
-        h = (rec.get("nucleotide") or {}).get("sequenceHash")
-        if not h:
-            kept.append(rec)
+    kept = dict(records_by_accession)
+    for acc, rec in records_by_accession.items():
+        paired = (rec.get("assemblyInfo") or {}).get("pairedAssembly") or {}
+        paired_acc = paired.get("accession")
+        if not paired_acc or paired_acc not in kept:
             continue
-        if h not in seen_hash_idx:
-            seen_hash_idx[h] = len(kept)
-            kept.append(rec)
-        else:
-            idx = seen_hash_idx[h]
-            if (rec.get("sourceDatabase") == "RefSeq"
-                    and kept[idx].get("sourceDatabase") != "RefSeq"):
-                kept[idx] = rec
+        if acc.startswith("GCA_") and paired_acc.startswith("GCF_"):
+            kept.pop(acc, None)
+        elif acc.startswith("GCF_") and paired_acc.startswith("GCA_"):
+            kept.pop(paired_acc, None)
     return kept
 
 
-def extract_cds_entries(annotation_rec):
-    """Yield one dict per top-level CDS in an annotation_report record.
+def discover_assembly_dirs(data_dir, accessions):
+    """Return ``{accession: directory}`` for each requested accession present
+    as a per-assembly subdirectory of a downloaded
+    `datasets download genome ...` package."""
+    data_dir = Path(data_dir)
+    return {acc: data_dir / acc for acc in accessions if (data_dir / acc).is_dir()}
 
-    ``maturePeptide`` sub-entries are deliberately excluded -- see the module
-    docstring.
+
+def parse_cds_protein_id(header):
+    """Pull the protein accession out of a cds_from_genomic.fna header, e.g.
+    ``[protein_id=YP_010790221.1]``. Returns ``None`` if absent -- a CDS with
+    no protein product (e.g. a pseudogene) has nothing to pair."""
+    m = _PROTEIN_ID_RE.search(header)
+    return m.group(1) if m else None
+
+
+def build_assembly_genes(cds_seqs, prot_seqs):
+    """Pair each CDS in one assembly's cds_from_genomic.fna with its protein
+    in the sibling protein.faa, by protein_id.
+
+    ``cds_seqs``/``prot_seqs`` are ``{seqid: (header, sequence)}`` dicts from
+    `load_fasta`, in file order. Returns an ordered list of
+    ``(nt_seq, aa_seq)`` tuples; a CDS with no protein_id or no matching
+    protein record is skipped.
     """
-    accession = annotation_rec.get("accession")
-    for gene in annotation_rec.get("genes", []):
-        gene_name = gene.get("name", "")
-        for cds in gene.get("cds", []):
-            nt = cds.get("nucleotide") or {}
-            prot = cds.get("protein") or {}
-            nt_seqid = nt.get("seqId")
-            prot_seqid = prot.get("seqId")
-            if not nt_seqid or not prot_seqid:
-                continue
-            yield {
-                "accession": accession,
-                "gene_name": cds.get("name") or gene_name,
-                "nt_seqid": nt_seqid,
-                "prot_seqid": prot_seqid,
-            }
-
-
-def _unique_sanitized_id(raw_key, used_ids):
-    base = sanitize_genome_id(raw_key)
-    candidate = base
-    i = 2
-    while candidate in used_ids:
-        candidate = f"{base}_{i}"
-        i += 1
-    used_ids.add(candidate)
-    return candidate
-
-
-def build_genomes(data_report_recs, annotation_recs):
-    """Group per-accession CDS/protein pairs into per-genome gene lists.
-
-    Returns ``{genome_id: {"accessions": [...], "representative_accession":
-    acc, "entries": [...]}}``, keyed by a unique, filesystem-safe genome ID.
-    Genomes with zero resolvable CDS entries (e.g. an accession present in
-    data_report.jsonl but missing from annotation_report.jsonl) are omitted.
-    """
-    ann_by_accession = {r.get("accession"): r for r in annotation_recs}
-
-    groups = {}
-    for rec in data_report_recs:
-        accession = rec.get("accession")
-        if not accession:
+    genes = []
+    for header, nt_seq in cds_seqs.values():
+        protein_id = parse_cds_protein_id(header)
+        if protein_id is None:
             continue
-        raw_key = genome_group_key(rec)
-        groups.setdefault(raw_key, []).append(accession)
-
-    genomes = {}
-    used_ids = set()
-    for raw_key, accessions in groups.items():
-        entries = []
-        for accession in accessions:
-            ann = ann_by_accession.get(accession)
-            if ann is None:
-                continue
-            entries.extend(extract_cds_entries(ann))
-        if not entries:
+        prot_rec = prot_seqs.get(protein_id)
+        if prot_rec is None:
             continue
-        genome_id = _unique_sanitized_id(raw_key, used_ids)
-        genomes[genome_id] = {
-            "accessions": accessions,
-            "representative_accession": accessions[0],
-            "entries": entries,
-        }
-    return genomes
+        genes.append((nt_seq, prot_rec[1]))
+    return genes
 
 
 def filter_genomes_by_gene_count(genomes, min_frac=0.5):
@@ -272,69 +219,7 @@ def ambiguous_base_fraction(nt_seq):
     return n_ambig / len(seq)
 
 
-def reverse_complement(nt_seq):
-    """Reverse-complement a nucleotide sequence (case-preserving, N-safe)."""
-    comp = str.maketrans("ACGTNacgtn", "TGCANtgcan")
-    return nt_seq.translate(comp)[::-1]
-
-
-def translate(nt_seq, table=CODON_TABLE):
-    """Translate a nucleotide sequence in frame 0. Unknown codons -> 'X'."""
-    seq = nt_seq.upper().replace("\n", "")
-    usable_len = len(seq) - (len(seq) % 3)
-    return "".join(
-        table.get(seq[i:i + 3], "X") for i in range(0, usable_len, 3)
-    )
-
-
-def _match_score(translated, aa_seq):
-    """Fraction of identical residues over the longer of the two sequences
-    (trailing stops stripped from both). Crude but enough to tell a correct
-    orientation from a scrambled one -- see resolve_cds_strand."""
-    t = translated.rstrip("*")
-    a = aa_seq.rstrip("*")
-    if not t or not a:
-        return 0.0
-    n = min(len(t), len(a))
-    matches = sum(1 for x, y in zip(t[:n], a[:n]) if x == y)
-    return matches / max(len(t), len(a))
-
-
-def resolve_cds_strand(nt_seq, aa_seq, min_score=0.5):
-    """Pick whichever orientation/frame of ``nt_seq`` translates to match
-    ``aa_seq``, trimming leading bases as needed.
-
-    Two independent, real-data-confirmed quirks make this necessary:
-    - NCBI's `cds.fna` does not reverse-complement minus-strand/ambisense CDS
-      features (see module docstring), so the forward, frame-0 extraction is
-      only sometimes the correct orientation.
-    - Some CDS ranges (confirmed on a Norovirus ORF1/ORF2 ribosomal-frameshift
-      junction, e.g. `nucleotide.range` ``1-5099`` translating cleanly only
-      2 bases into the record) start a base or two before the real
-      translation start -- a side effect of how NCBI records the CDS span
-      across a programmed ribosomal frameshift -- so frame 0 on the correct
-      strand still is not guaranteed to be the correct frame.
-
-    Tries all 3 frames on both the given sequence and its reverse
-    complement (6 candidates), scores each against ``aa_seq``, and returns
-    whichever trimmed sequence scores highest -- or ``None`` if none of the
-    6 match ``aa_seq`` well enough to trust.
-    """
-    rev_seq = reverse_complement(nt_seq)
-    best_seq, best_score = None, -1.0
-    for seq in (nt_seq, rev_seq):
-        for frame in range(3):
-            trimmed = seq[frame:]
-            score = _match_score(translate(trimmed), aa_seq)
-            if score > best_score:
-                best_seq, best_score = trimmed, score
-    if best_score < min_score:
-        return None
-    return best_seq
-
-
-def write_genome_fastas(genomes, cds_seqs, prot_seqs, nucl_dir, prot_dir,
-                         max_ambiguous_frac=0.05):
+def write_genome_fastas(genomes, nucl_dir, prot_dir, max_ambiguous_frac=0.05):
     """Write one ``<genome_id>.fna``/``.faa`` pair per genome.
 
     Genes are renumbered ``<genome_id>_<n>`` (1-based, in entry order) so
@@ -342,9 +227,9 @@ def write_genome_fastas(genomes, cds_seqs, prot_seqs, nucl_dir, prot_dir,
     the rest of OrthoPhyl expects from an annotator
     (`python_scripts/viral_annotate.py`'s ``normalize_records`` does the same
     for the VADR/VIGOR4 path). A gene is skipped (and logged) when its
-    sequence is missing from the pooled FASTAs, contains an in-frame stop
-    before its end, or exceeds ``max_ambiguous_frac`` non-ACGT bases. A
-    genome that loses every gene this way is dropped entirely.
+    nucleotide sequence contains an in-frame stop before its end, or exceeds
+    ``max_ambiguous_frac`` non-ACGT bases. A genome that loses every gene
+    this way is dropped entirely.
 
     Returns ``{genome_id: n_genes_written}``.
     """
@@ -354,36 +239,20 @@ def write_genome_fastas(genomes, cds_seqs, prot_seqs, nucl_dir, prot_dir,
     prot_dir.mkdir(parents=True, exist_ok=True)
 
     written = {}
-    for genome_id, g in genomes.items():
+    for accession, g in genomes.items():
+        genome_id = sanitize_genome_id(accession)
         nt_lines = []
         aa_lines = []
         n = 0
-        for entry in g["entries"]:
-            nt_rec = cds_seqs.get(entry["nt_seqid"])
-            aa_rec = prot_seqs.get(entry["prot_seqid"])
-            if nt_rec is None or aa_rec is None:
-                print(f"[gather_viral_annots] {genome_id}: missing sequence "
-                      f"for {entry['nt_seqid']} / {entry['prot_seqid']}, "
-                      f"skipping gene", file=sys.stderr)
-                continue
-            _, nt_seq = nt_rec
-            _, aa_seq = aa_rec
-            resolved = resolve_cds_strand(nt_seq, aa_seq)
-            if resolved is None:
-                print(f"[gather_viral_annots] {genome_id}: could not resolve "
-                      f"strand orientation for {entry['nt_seqid']} (neither "
-                      f"orientation matches {entry['prot_seqid']}), "
-                      f"skipping gene", file=sys.stderr)
-                continue
-            nt_seq = resolved
+        for nt_seq, aa_seq in g["entries"]:
             if has_internal_stop(nt_seq):
                 print(f"[gather_viral_annots] {genome_id}: internal stop in "
-                      f"{entry['nt_seqid']}, skipping gene", file=sys.stderr)
+                      f"a CDS, skipping gene", file=sys.stderr)
                 continue
             if ambiguous_base_fraction(nt_seq) > max_ambiguous_frac:
                 print(f"[gather_viral_annots] {genome_id}: too many "
-                      f"ambiguous bases in {entry['nt_seqid']}, skipping "
-                      f"gene", file=sys.stderr)
+                      f"ambiguous bases in a CDS, skipping gene",
+                      file=sys.stderr)
                 continue
             n += 1
             gene_id = f"{genome_id}_{n}"
@@ -399,7 +268,19 @@ def write_genome_fastas(genomes, cds_seqs, prot_seqs, nucl_dir, prot_dir,
     return written
 
 
-def write_metadata_tsv(written_genome_ids, genomes, data_report_recs, out_path):
+def _field_or_na(value):
+    value = (value or "").strip()
+    return value if value else "NA"
+
+
+def _sanitize_field(value):
+    """Collapse internal whitespace to underscores so a field can never
+    split a space-delimited row (mirrors parse_asm_metadata.py's
+    sanitize_field)."""
+    return "_".join(str(value).split())
+
+
+def write_metadata_tsv(written_genome_ids, assembly_report, out_path):
     """Write ``all_asm_acc_metadata`` in the existing space-delimited format.
 
     Column order (see ``parse_asm_metadata.py``'s ``project_metadata``, which
@@ -410,16 +291,13 @@ def write_metadata_tsv(written_genome_ids, genomes, data_report_recs, out_path):
         excl_from_refseq geo_loc collected_by sequenced_by biosample_owner
         asm_submitter lat_lon
 
-    Virus genome packages carry no BioSample accession of their own, so
-    ``accession`` and ``biosample`` are both set to the sanitized genome ID
-    -- the same stem used for ``<genome_id>.fna``/``.faa`` -- so a later
-    ``--geo`` lookup (keyed on column 1) resolves against the same ID used
-    everywhere else in this pipeline. ``taxcheck``/``excl_from_refseq`` and
-    the trailing submitter-provenance columns (9-13, see
-    ``geo_provenance.py``) have no virus-package equivalent and are set to
-    "NA" -- NOT "", which a whitespace-`.split()` reader (e.g.
-    ``annotate_tree_by_country.py``'s ``parse_metadata``) collapses away,
-    silently shifting every later column left.
+    Unlike the old NCBI-Virus-pooled path, Assembly-DB records carry a real
+    BioSample, so biosample/geo_loc/collected_by/biosample_owner/asm_submitter
+    /lat_lon are populated from ``assemblyInfo.biosample``/``.submitter``
+    instead of being hardcoded "NA". ``sequenced_by`` has no clean Assembly-DB
+    equivalent (``sequencingTech`` names a platform, not a sequencing center)
+    and stays "NA". ``taxcheck``/``excl_from_refseq`` have no virus-package
+    equivalent either and stay "NA".
 
     Every field is whitespace-collapsed-then-underscored, matching
     ``parse_asm_metadata.py``'s ``sanitize_field`` -- a species name
@@ -428,59 +306,59 @@ def write_metadata_tsv(written_genome_ids, genomes, data_report_recs, out_path):
     after it for whitespace-splitting readers like this file's own
     ``annotate_tree_by_country.py``.
     """
-    by_accession = {r.get("accession"): r for r in data_report_recs}
     lines = []
     for genome_id in written_genome_ids:
-        g = genomes[genome_id]
-        rec = by_accession.get(g["representative_accession"], {})
-        virus = rec.get("virus") or {}
-        species = _sanitize_field(virus.get("organismName", ""))
-        taxid = str(virus.get("taxId", ""))
-        geo = _sanitize_field((rec.get("location") or {}).get("geographicLocation", ""))
+        rec = assembly_report.get(genome_id, {})
+        organism = rec.get("organism") or {}
+        species = _sanitize_field(organism.get("organismName", ""))
+        taxid = str(organism.get("taxId", ""))
+        assembly_info = rec.get("assemblyInfo") or {}
+        biosample = assembly_info.get("biosample") or {}
+        biosample_acc = biosample.get("accession") or genome_id
+        geo = _field_or_na(_sanitize_field(biosample.get("geoLocName", "")))
+        collected_by = _field_or_na(_sanitize_field(biosample.get("collectedBy", "")))
+        owner = _field_or_na(_sanitize_field((biosample.get("owner") or {}).get("name", "")))
+        submitter = _field_or_na(_sanitize_field(assembly_info.get("submitter", "")))
+        lat_lon = _field_or_na(_sanitize_field(biosample.get("latLon", "")))
         lines.append(" ".join([
-            genome_id, species, f"{species}.{genome_id}", genome_id,
-            taxid, "NA", "NA", geo, "NA", "NA", "NA", "NA", "NA",
+            genome_id, species, f"{species}.{genome_id}", biosample_acc,
+            taxid, "NA", "NA", geo, collected_by, "NA", owner, submitter,
+            lat_lon,
         ]))
     Path(out_path).write_text("".join(f"{l}\n" for l in lines))
-
-
-def _sanitize_field(value):
-    """Collapse internal whitespace to underscores so a field can never
-    split a space-delimited row (mirrors parse_asm_metadata.py's
-    sanitize_field)."""
-    return "_".join(str(value).split())
 
 
 # --------------------------------------------------------------------------- #
 # Thin subprocess/filesystem wrappers (not unit-tested against real network). #
 # --------------------------------------------------------------------------- #
 
-def fetch_virus_summary(taxon, datasets_bin="datasets", extra_filters=None):
-    """Run ``datasets summary virus genome taxon`` and return parsed records.
+def fetch_assembly_summary(taxon, datasets_bin="datasets", extra_filters=None):
+    """Run ``datasets summary genome taxon ... --annotated`` and return
+    parsed records.
 
     Used only to count matching genomes before committing to a full
     download (the `--max-total-genomes` guardrail).
     """
-    cmd = [datasets_bin, "summary", "virus", "genome", "taxon", taxon,
-           "--as-json-lines"]
+    cmd = [datasets_bin, "summary", "genome", "taxon", taxon,
+           "--annotated", "--as-json-lines"]
     cmd.extend(extra_filters or [])
     proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return parse_jsonlines(proc.stdout)
 
 
-def download_virus_package(taxon, dest_zip, datasets_bin="datasets",
+def download_genome_package(taxon, dest_zip, datasets_bin="datasets",
                              extra_filters=None):
-    """Run ``datasets download virus genome taxon ... --include
-    cds,protein,annotation`` into ``dest_zip``."""
-    cmd = [datasets_bin, "download", "virus", "genome", "taxon", taxon,
-           "--include", "cds,protein,annotation",
+    """Run ``datasets download genome taxon ... --annotated --include
+    cds,protein`` into ``dest_zip``."""
+    cmd = [datasets_bin, "download", "genome", "taxon", taxon,
+           "--annotated", "--include", "cds,protein",
            "--filename", str(dest_zip), "--no-progressbar"]
     cmd.extend(extra_filters or [])
     subprocess.run(cmd, check=True)
 
 
 def unpack_package(zip_path, dest_dir):
-    """Unzip a `datasets` virus package and return its ``data/`` dir."""
+    """Unzip a `datasets` genome package and return its ``data/`` dir."""
     dest_dir = Path(dest_dir)
     with zipfile.ZipFile(zip_path) as zf:
         zf.extractall(dest_dir)
@@ -493,7 +371,7 @@ def unpack_package(zip_path, dest_dir):
 
 def run(taxon, out_dir, datasets_bin="datasets", extra_filters=None,
         max_total_genomes=None, min_gene_frac=0.5, max_ambiguous_frac=0.05):
-    """End-to-end: summarize -> guardrail -> download -> split -> QC -> write.
+    """End-to-end: summarize -> guardrail -> download -> pair -> QC -> write.
 
     Returns a dict summary (genome counts at each stage) for logging/tests.
     """
@@ -502,25 +380,38 @@ def run(taxon, out_dir, datasets_bin="datasets", extra_filters=None,
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if max_total_genomes is not None:
-        summary = fetch_virus_summary(taxon, datasets_bin, extra_filters)
+        summary = fetch_assembly_summary(taxon, datasets_bin, extra_filters)
         if len(summary) > max_total_genomes:
             raise RuntimeError(
-                f"{taxon}: {len(summary)} genomes exceed --max-total-genomes "
-                f"{max_total_genomes}. Narrow the taxon with "
-                f"--complete-only/--refseq/--host/--released-after, or raise "
+                f"{taxon}: {len(summary)} annotated assemblies exceed "
+                f"--max-total-genomes {max_total_genomes}. Narrow the taxon "
+                f"with --complete-only/--refseq/--released-after, or raise "
                 f"the ceiling.")
 
-    zip_path = out_dir / "virus_package.zip"
-    download_virus_package(taxon, zip_path, datasets_bin, extra_filters)
+    zip_path = out_dir / "genome_package.zip"
+    download_genome_package(taxon, zip_path, datasets_bin, extra_filters)
     data_dir = unpack_package(zip_path, out_dir / "unpacked")
 
-    data_report_recs = parse_jsonlines((data_dir / "data_report.jsonl").read_text())
-    annotation_recs = parse_jsonlines((data_dir / "annotation_report.jsonl").read_text())
-    cds_seqs = load_fasta(data_dir / "cds.fna")
-    prot_seqs = load_fasta(data_dir / "protein.faa")
+    assembly_report = load_assembly_report(data_dir)
+    assembly_report = dedupe_paired_assemblies(assembly_report)
 
-    data_report_recs = dedupe_prefer_refseq(data_report_recs)
-    genomes = build_genomes(data_report_recs, annotation_recs)
+    genomes = {}
+    assembly_dirs = discover_assembly_dirs(data_dir, assembly_report.keys())
+    for accession, assembly_dir in assembly_dirs.items():
+        cds_file = assembly_dir / "cds_from_genomic.fna"
+        prot_file = assembly_dir / "protein.faa"
+        if not cds_file.exists() or not prot_file.exists():
+            print(f"[gather_viral_annots] {accession}: missing "
+                  f"cds_from_genomic.fna/protein.faa, skipping",
+                  file=sys.stderr)
+            continue
+        genes = build_assembly_genes(load_fasta(cds_file), load_fasta(prot_file))
+        if not genes:
+            print(f"[gather_viral_annots] {accession}: no CDS/protein pairs "
+                  f"resolved, skipping", file=sys.stderr)
+            continue
+        genomes[accession] = {"entries": genes}
+
     n_before_qc = len(genomes)
     genomes, dropped = filter_genomes_by_gene_count(genomes, min_gene_frac)
     if dropped:
@@ -529,14 +420,13 @@ def run(taxon, out_dir, datasets_bin="datasets", extra_filters=None,
 
     nucl_dir = out_dir / "annots_nucls"
     prot_dir = out_dir / "annots_prots"
-    written = write_genome_fastas(genomes, cds_seqs, prot_seqs, nucl_dir,
-                                   prot_dir, max_ambiguous_frac)
-    write_metadata_tsv(written, genomes, data_report_recs,
+    written = write_genome_fastas(genomes, nucl_dir, prot_dir, max_ambiguous_frac)
+    write_metadata_tsv(list(written.keys()), assembly_report,
                         out_dir / "all_asm_acc_metadata")
 
     return {
-        "n_accessions": len(data_report_recs),
-        "n_genomes_grouped": n_before_qc,
+        "n_assemblies_in_package": len(assembly_report),
+        "n_genomes_with_genes": n_before_qc,
         "n_genomes_after_qc": len(genomes),
         "n_genomes_written": len(written),
         "nucl_dir": str(nucl_dir),
@@ -547,16 +437,16 @@ def run(taxon, out_dir, datasets_bin="datasets", extra_filters=None,
 def main():
     p = argparse.ArgumentParser(
         description="Download NCBI's existing CDS+protein annotations for a "
-                     "viral taxon, split per genome.")
+                     "viral taxon's genome assemblies, split per genome.")
     p.add_argument("taxon", help="Taxon name or NCBI taxid, as accepted by "
-                                  "`datasets ... virus genome taxon`.")
+                                  "`datasets ... genome taxon`.")
     p.add_argument("--out-dir", required=True, type=Path)
     p.add_argument("--datasets-bin", default="datasets")
-    p.add_argument("--complete-only", action="store_true")
-    p.add_argument("--refseq", action="store_true")
-    p.add_argument("--host", default=None)
+    p.add_argument("--complete-only", action="store_true",
+                    help="Limit to assembly-level=complete genome.")
+    p.add_argument("--refseq", action="store_true",
+                    help="Limit to RefSeq (GCF_) assemblies only.")
     p.add_argument("--released-after", default=None)
-    p.add_argument("--geo-location", default=None)
     p.add_argument("--max-total-genomes", type=int, default=None)
     p.add_argument("--min-gene-frac", type=float, default=0.5)
     p.add_argument("--max-ambiguous-frac", type=float, default=0.05)
@@ -564,15 +454,11 @@ def main():
 
     extra_filters = []
     if args.complete_only:
-        extra_filters.append("--complete-only")
+        extra_filters.extend(["--assembly-level", "complete"])
     if args.refseq:
-        extra_filters.append("--refseq")
-    if args.host:
-        extra_filters.extend(["--host", args.host])
+        extra_filters.extend(["--assembly-source", "refseq"])
     if args.released_after:
         extra_filters.extend(["--released-after", args.released_after])
-    if args.geo_location:
-        extra_filters.extend(["--geo-location", args.geo_location])
 
     summary = run(args.taxon, args.out_dir, args.datasets_bin, extra_filters,
                   args.max_total_genomes, args.min_gene_frac,

@@ -2845,10 +2845,14 @@ class PipelineWrapper:
         Unlike _download_raw/_download_genomes (built around gather_filter_asms.sh's
         GC[AF] assembly accessions + CheckM2), viral taxa have no raw-assembly
         QC path at all -- utils/gather_viral_annots.py pulls NCBI's own
-        annotations via `datasets ... virus genome taxon` and splits the
-        pooled package into per-genome <id>.fna/<id>.faa pairs. Returns
-        (nucl_dir, prot_dir), fed straight into _run_orthophyl's
-        annotation_dirs (OrthoPhyl.sh's -a), bypassing Prodigal/VADR/VIGOR4.
+        annotations via `datasets ... genome taxon ... --annotated` (the
+        Assembly DB, same resource bacterial genomes use -- NOT the NCBI
+        Virus `virus genome taxon` nucleotide-record endpoint, which returns
+        every submitted sequence including partial/single-gene surveillance
+        records) and writes one <accession>.fna/<accession>.faa pair per
+        real GC[AF] assembly. Returns (nucl_dir, prot_dir), fed straight
+        into _run_orthophyl's annotation_dirs (OrthoPhyl.sh's -a), bypassing
+        Prodigal/VADR/VIGOR4.
 
         max_tree_genomes (not max_total_genomes) is passed as the pre-download
         genome-count guardrail, consistent with the ceiling _run_taxon_create_
@@ -4320,15 +4324,22 @@ class PipelineWrapper:
 
         There is no bacteria-style assembly_summary.txt for viruses, so this
         does not reuse TaxonAssemblyGatherer.query_ncbi() at all. Instead it
-        re-runs the same NCBI Virus download _run_taxon_create_mode_viral used
-        to build the DB (_download_viral_genomes), and diffs the resulting
+        re-runs the same NCBI Assembly-DB download _run_taxon_create_mode_viral
+        used to build the DB (_download_viral_genomes), and diffs the resulting
         genome IDs (annots_nucls/<id>.fna filenames) against the database's
-        stored assembly_accessions -- those IDs ARE the diff key here (not raw
-        NCBI nucleotide accessions): gather_viral_annots.py groups segments/
-        reassortants by isolate name when present, so a genome's filename stem
-        can be an isolate name rather than its accession (see build_genomes'
-        docstring). Diffing by the same genome-ID scheme the DB was created
-        with avoids a false "new" result on every update.
+        stored assembly_accessions -- those IDs ARE the diff key here, and
+        since gather_viral_annots.py now downloads real GC[AF] assemblies
+        (not NCBI Virus nucleotide records grouped by isolate name), the
+        filename stem is always a genuine assembly accession. Diffing by the
+        same genome-ID scheme the DB was created with avoids a false "new"
+        result on every update.
+
+        A DB built under the old NCBI-Virus/isolate-grouping scheme has
+        assembly_accessions that are isolate names or bare nucleotide
+        accessions, not GC[AF]_* -- every genome in it would look "new"
+        against a fresh GC[AF]-keyed download, silently re-adding the whole
+        taxon. Guarded below: fail fast and tell the user to rebuild with
+        --force instead of producing a bloated/duplicated database.
 
         New genomes are already NCBI-annotated CDS+protein, so they're added
         via ReLeaf's -a (annotation_dirs), not -g -- no VADR/VIGOR4 involved,
@@ -4339,14 +4350,14 @@ class PipelineWrapper:
         logger.info("=" * 70)
 
         if self.dry_run:
-            logger.info("  [DRY RUN] Would check for new NCBI Virus genomes and update database")
+            logger.info("  [DRY RUN] Would check for new NCBI Assembly-DB genomes and update database")
             logger.info("=" * 70)
             logger.info("PIPELINE COMPLETE (DRY RUN)!")
             logger.info("=" * 70)
             self._save_final_status()
             return 0
 
-        logger.info(f"\nQuerying NCBI Virus for {self.taxon} annotations...")
+        logger.info(f"\nQuerying NCBI Assembly DB for {self.taxon} annotations...")
         download_dir = self.output_dir / "new_assemblies"
         nucl_dir, prot_dir = self._download_viral_genomes(self.taxon, download_dir)
 
@@ -4355,15 +4366,25 @@ class PipelineWrapper:
             logger.error(f"✗ No viral genomes found for taxon '{self.taxon}'")
             return 1
 
-        logger.info(f"  ✓ Found {len(all_genome_ids)} total genomes in NCBI Virus")
+        logger.info(f"  ✓ Found {len(all_genome_ids)} total genomes in NCBI Assembly DB")
 
         existing_accessions = set(existing_db['config'].get('assembly_accessions', []))
+        non_accession = [a for a in existing_accessions if not a.startswith(('GCA_', 'GCF_'))]
+        if existing_accessions and len(non_accession) == len(existing_accessions):
+            raise RuntimeError(
+                f"Database '{existing_db['clade_name']}' was built under the old "
+                f"NCBI-Virus/isolate-grouping scheme (its assembly_accessions "
+                f"are not GC[AF]_* accessions, e.g. {non_accession[0]!r}). "
+                f"Diffing it against a fresh Assembly-DB download would treat "
+                f"every existing genome as new. Rebuild this database with "
+                f"--force instead of updating it.")
+
         new_ids = all_genome_ids - existing_accessions
 
         if not new_ids:
             logger.info(f"\n✓ Database is up to date! No new genomes found.")
             logger.info(f"  Current genomes: {len(existing_accessions)}")
-            logger.info(f"  NCBI Virus genomes: {len(all_genome_ids)}")
+            logger.info(f"  NCBI Assembly DB genomes: {len(all_genome_ids)}")
             self._save_final_status()
             return 0
 
